@@ -43,6 +43,9 @@ typedef struct {
                                  // device in the control session_start frame.
     /** Called when host emits `audio.tts_chunk` (start of a TTS burst). */
     void (*on_tts_started)(void *user);
+    /** Called when the host emits `audio.barge_in`: the user spoke over the reply
+     *  and playback has been stopped. */
+    void (*on_barge_in)(void *user);
     /** Called when host emits `audio.tts_end`. */
     void (*on_tts_ended)(void *user);
     // The host finished transcribing what the user said. `meaningful` is false

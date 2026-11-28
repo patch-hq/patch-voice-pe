@@ -7,7 +7,7 @@
 //      CONTROL frame from the host (never mints/fetches it, never calls the
 //      server's voice-token endpoint).
 //   2. The device presents that exact token, plus surfaceKind "device" and
-//      surfaceHasAec false, when opening the audio WSS.
+//      when opening the audio WSS.
 //   3. It identifies as surfaceKind "device" — never web/desktop/mobile.
 //
 // The bytes the device puts on the audio WSS are produced by
@@ -50,28 +50,25 @@ static void test_audio_session_start_exact_wire(void) {
         "\"deviceId\":\"voice-pe-abc123\","
         "\"chatId\":\"thread_speakers\","
         "\"role\":\"voice-device-conv\","
-        "\"token\":\"vt.daemon.pushed.token\","
-        "\"surfaceHasAec\":false}");
+        "\"token\":\"vt.daemon.pushed.token\"}");
     ASSERT_EQ_INT(n, (size_t)strlen(buf));
 }
 
-// surfaceKind is hard-coded "device" and surfaceHasAec hard-coded false — the
-// device can NEVER identify as web/desktop/mobile, and never claims hardware
-// AEC. Assert the substrings are present and that no other surfaceKind value
+// surfaceKind is hard-coded "device" — the device can NEVER identify as
+// web/desktop/mobile. Assert the substrings are present and that no other surfaceKind value
 // can leak through (there is no parameter that could change them).
-static void test_audio_session_start_is_device_no_aec(void) {
+static void test_audio_session_start_is_device(void) {
     char buf[1536];
     size_t n = 0;
     ASSERT_EQ_INT(pcf_encode_audio_session_start(
         buf, sizeof buf, &n, "s", "a", "sid", "dev1", "c", "tok"), PCF_OK);
     ASSERT_NOT_NULL(strstr(buf, "\"surfaceKind\":\"device\""));
-    ASSERT_NOT_NULL(strstr(buf, "\"surfaceHasAec\":false"));
+    ASSERT_TRUE(strstr(buf, "surfaceHasAec") == NULL);
     ASSERT_NOT_NULL(strstr(buf, "\"role\":\"voice-device-conv\""));
-    // Must NOT claim any other surface kind or hardware AEC.
+    // Must NOT claim any other surface kind.
     ASSERT_TRUE(strstr(buf, "\"surfaceKind\":\"web\"") == NULL);
     ASSERT_TRUE(strstr(buf, "\"surfaceKind\":\"desktop\"") == NULL);
     ASSERT_TRUE(strstr(buf, "\"surfaceKind\":\"mobile\"") == NULL);
-    ASSERT_TRUE(strstr(buf, "\"surfaceHasAec\":true") == NULL);
 }
 
 // End-to-end token provenance: the per-session voice token the device replays
@@ -164,7 +161,7 @@ static void test_audio_session_start_buffer_overflow(void) {
 int main(void) {
     fprintf(stderr, "test_audio_session_start:\n");
     TEST_RUN(test_audio_session_start_exact_wire);
-    TEST_RUN(test_audio_session_start_is_device_no_aec);
+    TEST_RUN(test_audio_session_start_is_device);
     TEST_RUN(test_audio_token_is_daemon_pushed_verbatim);
     TEST_RUN(test_audio_token_long_jwt_roundtrip);
     TEST_RUN(test_audio_session_start_requires_device_and_token);

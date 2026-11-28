@@ -124,14 +124,13 @@ pcf_status_t pcf_encode_mute_changed(char *out, size_t out_cap, size_t *written,
 //
 //   { "type":"audio.session_start", "sessionId", "accountId", "surfaceId",
 //     "surfaceKind":"device", "deviceId", "chatId", "role":"voice-device-conv",
-//     "token", "surfaceHasAec":false }
+//     "token" }
 //
 // This is the wire-contract heart of spec/16 §"Voice-token delivery":
 //   - `token` is the daemon-pushed per-session voice token (from the
 //     session_start CONTROL frame). The device NEVER mints or fetches it and
 //     never calls the server's voice-token endpoint — it replays verbatim.
 //   - `surfaceKind` is hard-coded "device" (never web/desktop/mobile).
-//   - `surfaceHasAec` is hard-coded false (no hardware AEC; host runs AEC3).
 //   - surfaceKind=="device" REQUIRES a non-empty deviceId (wire
 //     validateDeviceIdCoupling); a missing/empty deviceId is a config bug, so
 //     this returns PCF_ERR_MISSING rather than emitting an invalid frame.

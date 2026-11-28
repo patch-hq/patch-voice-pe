@@ -13,7 +13,8 @@
 #   - patch_led_table:      every pds_state_t has a row, deterministic colours
 #   - audio_session_start:  the audio-WSS handshake envelope — daemon-pushed
 #                           voice token replayed verbatim, surfaceKind "device",
-#                           surfaceHasAec false, never minted on-device (F1-11)
+#                           never minted on-device (F1-11)
+#   - audio_events:         classifying the host's JSON events (barge_in stops playback)
 #   - tts_render:           PCM16 -> 32-bit-slot widening that drives the
 #                           speaker — full-scale, in order, no drops (F1-audible-1)
 
@@ -92,6 +93,7 @@ add_library(patch_state STATIC
     ${STATE_DIR}/patch_led_diff.c
     ${STATE_DIR}/patch_mic_pump_state.c
     ${STATE_DIR}/patch_tts_render.c
+    ${STATE_DIR}/patch_audio_events.c
 )
 
 # Button-press classifier — pure C, no FreeRTOS / ESP-IDF deps. Lives in
@@ -118,6 +120,7 @@ add_patch_test(test_setup)
 add_patch_test(test_mic_pump_state)
 add_patch_test(test_audio_session_start)
 add_patch_test(test_tts_render)
+add_patch_test(test_audio_events)
 
 add_executable(test_button test_button.c)
 target_link_libraries(test_button PRIVATE patch_press)

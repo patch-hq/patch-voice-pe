@@ -26,7 +26,7 @@ The device restarts and connects. To remove it, revoke it in the same Patch sett
 | Slow red pulse                 | Can't reach Patch                         |
 | Blue spinning                  | Not set up yet                            |
 
-- Say "Hey Patch" or press the button while it is speaking to interrupt it.
+- Talk over it, say "Hey Patch" or press the button while it is speaking to interrupt it. Talking over it keeps the session open and it carries on listening; the other two start a fresh one.
 - Turn the dial to change the volume (0 to 10, remembered across restarts).
 - Hold the button for 10 seconds to forget the server and token.
 

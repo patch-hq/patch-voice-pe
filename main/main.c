@@ -71,6 +71,7 @@ static void on_button(pb_event_t ev, void *user);
 static void on_wake_word(void *user);
 static void on_tts_started(void *user);
 static void on_tts_ended(void *user);
+static void on_barge_in(void *user);
 static void on_transcript(bool meaningful, void *user);
 static void on_session_state(const char *state, void *user);
 static void on_audio_session_closed(void *user);
@@ -260,6 +261,7 @@ static void open_audio_session_now(void) {
         .chat_id     = s_active_chat_id,
         .voice_token = s_voice_token,
         .on_tts_started     = on_tts_started,
+        .on_barge_in        = on_barge_in,
         .on_tts_ended       = on_tts_ended,
         .on_transcript      = on_transcript,
         .on_state           = on_session_state,
@@ -406,6 +408,15 @@ static void on_tts_started(void *u) {
     pds_dispatch(&s_state, PDS_EV_TTS_STARTED);
     render_state();
 }
+// The host heard the user speak over the reply and the speaker has been cut:
+// the device is listening again on the same session.
+static void on_barge_in(void *u) {
+    (void)u;
+    ESP_LOGI(TAG, "interrupted by the user's voice");
+    s_tts_active = false;
+    patch_led_set_phase(PLED_PHASE_LISTENING);
+    render_state();
+}
 static void on_tts_ended(void *u) {
     (void)u;
     pds_dispatch(&s_state, PDS_EV_TTS_ENDED);
@@ -436,10 +447,11 @@ static void on_audio_session_closed(void *u) {
 
 
 // ---------- interrupting a reply ---------------------------------------------
-// The speaker sits beside the mics and the XMOS canceller only takes ~5 dB off
-// the device's own voice, so plain speech can't be told apart from it. A reply
-// is interrupted by the wake word or a button press instead: playback stops,
-// the session ends, and a fresh one opens straight away to listen.
+// The mic keeps streaming while a reply plays (the XMOS chip cancels the
+// device's own voice). When the host hears the user speak over it, it sends
+// audio.barge_in and on_barge_in stops the speaker; the session carries on.
+// The wake word and the button are heard by the device itself: those end the
+// session, and a fresh one opens straight away to listen.
 
 static bool reply_playing(void) {
     return s_tts_active || patch_audio_playback_pending() > 0;
