@@ -162,15 +162,14 @@ pcf_status_t pcf_encode_audio_session_start(char *out, size_t out_cap,
     w_quote(&w, surface_id);
     // surfaceKind is ALWAYS "device" for this firmware — never web/desktop/
     // mobile. The token is the daemon-pushed voice token, replayed verbatim;
-    // the device never mints it. surfaceHasAec is ALWAYS false (no hardware
-    // AEC — the host runs AEC3 for device sessions).
+    // the device never mints it.
     w_puts(&w, ",\"surfaceKind\":\"device\",\"deviceId\":");
     w_quote(&w, device_id);
     w_puts(&w, ",\"chatId\":");
     w_quote(&w, chat_id);
     w_puts(&w, ",\"role\":\"voice-device-conv\",\"token\":");
     w_quote(&w, voice_token);
-    w_puts(&w, ",\"surfaceHasAec\":false}");
+    w_puts(&w, "}");
     return w_finish(&w, written);
 }
 

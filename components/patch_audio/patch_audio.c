@@ -24,6 +24,7 @@
 #include "patch_codec.h"
 #include "patch_control_frames.h"
 #include "patch_tts_render.h"
+#include "patch_audio_events.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -162,6 +163,9 @@ static atomic_bool s_host_ready = false;
 // Set when the host says a reply is complete (audio.tts_end): a reply shorter
 // than PREBUFFER must still play rather than wait for audio that never comes.
 static atomic_bool s_tts_flush = false;
+// Set when the host says the user spoke over the reply: the feeder (the only
+// reader of the playback buffer) throws away what is still queued.
+static atomic_bool s_flush_playback = false;
 static uint32_t s_rx_csum = 0;   // running sum of received PCM samples (corruption diag)
 static uint32_t s_rx_ccnt = 0;   // running count of received PCM samples
 // Timestamp (us) of the last received TTS frame. EXPERIMENT: the mic uplink
@@ -582,6 +586,11 @@ static void play_feeder_task(void *arg) {
     }
 #endif
     while (atomic_load(&s_active)) {
+        if (atomic_exchange(&s_flush_playback, false)) {
+            uint8_t drop[512];
+            while (xStreamBufferReceive(s_play_buf, drop, sizeof drop, 0) > 0) {}
+            s_last_play_us = 0;   // the reply is over: no echo tail to wait out
+        }
         if (!primed) {
             size_t avail = xStreamBufferBytesAvailable(s_play_buf);
             if (avail < PREBUFFER && !(atomic_load(&s_tts_flush) && avail > 0)) {
@@ -764,9 +773,16 @@ static void text_dispatch_task(void *arg) {
     while (atomic_load(&s_active)) {
         char *body = NULL;
         if (xQueueReceive(s_text_q, &body, pdMS_TO_TICKS(50)) != pdTRUE) continue;
-        if (strstr(body, "audio.tts_chunk")) {
+        const pae_kind_t kind = pae_classify(body);
+        if (kind == PAE_BARGE_IN) {
+            // The user spoke over the reply: stop playing at once. What the
+            // speaker still holds is dropped; the session stays open.
+            atomic_store(&s_flush_playback, true);
+            atomic_store(&s_tts_flush, false);
+            if (s_cfg.on_barge_in) s_cfg.on_barge_in(s_cfg.user);
+        } else if (kind == PAE_TTS_CHUNK) {
             if (s_cfg.on_tts_started) s_cfg.on_tts_started(s_cfg.user);
-        } else if (strstr(body, "\"audio.state\"")) {
+        } else if (kind == PAE_STATE) {
             atomic_store(&s_host_ready, true);
             if (s_cfg.on_state) {
                 const char *st = strstr(body, "\"state\":\"");
@@ -777,13 +793,13 @@ static void text_dispatch_task(void *arg) {
                     if (n < sizeof name) { memcpy(name, st, n); s_cfg.on_state(name, s_cfg.user); }
                 }
             }
-        } else if (strstr(body, "audio.transcript_final")) {
+        } else if (kind == PAE_TRANSCRIPT) {
             bool meaningful = !strstr(body, "\"text\":\"\"") && !strstr(body, "\"addressed\":false");
             if (s_cfg.on_transcript) s_cfg.on_transcript(meaningful, s_cfg.user);
-        } else if (strstr(body, "audio.tts_end")) {
+        } else if (kind == PAE_TTS_END) {
             atomic_store(&s_tts_flush, true);
             if (s_cfg.on_tts_ended) s_cfg.on_tts_ended(s_cfg.user);
-        } else if (strstr(body, "audio.error")) {
+        } else if (kind == PAE_ERROR) {
             ESP_LOGE(TAG, "audio error from daemon: %s", body);
             if (s_ws) esp_websocket_client_close(s_ws, pdMS_TO_TICKS(100));
         }

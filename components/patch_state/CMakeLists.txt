@@ -8,6 +8,7 @@ idf_component_register(
         "patch_setup.c"
         "patch_mic_pump_state.c"
         "patch_tts_render.c"
+        "patch_audio_events.c"
     INCLUDE_DIRS
         "include"
     REQUIRES

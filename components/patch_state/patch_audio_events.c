@@ -1,0 +1,14 @@
+#include "patch_audio_events.h"
+
+#include <string.h>
+
+pae_kind_t pae_classify(const char *body) {
+    if (!body) return PAE_UNKNOWN;
+    if (strstr(body, "audio.barge_in")) return PAE_BARGE_IN;
+    if (strstr(body, "audio.tts_chunk")) return PAE_TTS_CHUNK;
+    if (strstr(body, "\"audio.state\"")) return PAE_STATE;
+    if (strstr(body, "audio.transcript_final")) return PAE_TRANSCRIPT;
+    if (strstr(body, "audio.tts_end")) return PAE_TTS_END;
+    if (strstr(body, "audio.error")) return PAE_ERROR;
+    return PAE_UNKNOWN;
+}
