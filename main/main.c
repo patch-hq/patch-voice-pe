@@ -76,6 +76,7 @@ static void on_transcript(bool meaningful, void *user);
 static void on_session_state(const char *state, void *user);
 static void on_audio_session_closed(void *user);
 static void render_state(void);
+static void on_client_too_old(void *user);
 
 // Conversation state shared by the audio callbacks, follow-up timer and interruption.
 static volatile bool s_tts_active = false;
@@ -262,6 +263,7 @@ static void open_audio_session_now(void) {
         .voice_token = s_voice_token,
         .on_tts_started     = on_tts_started,
         .on_barge_in        = on_barge_in,
+        .on_client_too_old  = on_client_too_old,
         .on_tts_ended       = on_tts_ended,
         .on_transcript      = on_transcript,
         .on_state           = on_session_state,
@@ -562,8 +564,19 @@ static void on_button(pb_event_t ev, void *user) {
     }
 }
 
+// Set once Patch has refused this firmware as too old; the ring shows it until
+// the update (which reboots the device) lands.
+static volatile bool s_update_required;
+
+static void on_client_too_old(void *u) {
+    (void)u;
+    s_update_required = true;
+    patch_ota_check_now();
+}
+
 static void render_state(void) {
-    patch_led_set(s_state.state);
+    patch_led_set(s_update_required && s_state.state == PDS_STATE_IDLE ? PDS_STATE_UPDATE_REQUIRED
+                                                                        : s_state.state);
     // Emit the LED-ring state over serial so the rendered indication is
     // observable on a headless bench (no camera on the ring). The string is
     // the same pds_state_t that drives the physical LED pattern table.

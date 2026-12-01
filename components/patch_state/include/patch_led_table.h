@@ -30,6 +30,7 @@ typedef enum {
 // include patch_device_state.h directly for these visual-only states.
 #define LED_STATE_PAIRING_IN_PROGRESS PDS_STATE_PAIRING_IN_PROGRESS
 #define LED_STATE_PAIRING_FAILED      PDS_STATE_PAIRING_FAILED
+#define LED_STATE_UPDATE_REQUIRED     PDS_STATE_UPDATE_REQUIRED
 
 // True if the pattern animates over time (frame-dependent rendering). The
 // renderer uses this to decide whether to keep ticking at 60 Hz or fall

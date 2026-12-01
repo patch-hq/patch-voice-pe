@@ -10,6 +10,7 @@ static void test_every_state_has_a_row(void) {
         PDS_STATE_LISTENING, PDS_STATE_AGENT_SPEAKING, PDS_STATE_RINGING,
         PDS_STATE_MUTED,
         PDS_STATE_PAIRING_IN_PROGRESS, PDS_STATE_PAIRING_FAILED,
+        PDS_STATE_UPDATE_REQUIRED,
     };
     for (size_t i = 0; i < sizeof states / sizeof states[0]; i++) {
         plp_descriptor_t d = plp_for_state(states[i]);

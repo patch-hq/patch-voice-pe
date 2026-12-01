@@ -46,6 +46,8 @@ typedef struct {
     /** Called when the host emits `audio.barge_in`: the user spoke over the reply
      *  and playback has been stopped. */
     void (*on_barge_in)(void *user);
+    // Patch refused this firmware's frames (audio.error client_too_old).
+    void (*on_client_too_old)(void *user);
     /** Called when host emits `audio.tts_end`. */
     void (*on_tts_ended)(void *user);
     // The host finished transcribing what the user said. `meaningful` is false

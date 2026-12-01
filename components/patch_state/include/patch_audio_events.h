@@ -10,6 +10,7 @@ typedef enum {
     PAE_STATE,          // audio.state
     PAE_TRANSCRIPT,     // audio.transcript_final
     PAE_ERROR,          // audio.error
+    PAE_CLIENT_TOO_OLD, // audio.error code client_too_old: Patch refused this firmware
 } pae_kind_t;
 
 pae_kind_t pae_classify(const char *body);

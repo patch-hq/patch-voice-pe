@@ -9,6 +9,8 @@ pae_kind_t pae_classify(const char *body) {
     if (strstr(body, "\"audio.state\"")) return PAE_STATE;
     if (strstr(body, "audio.transcript_final")) return PAE_TRANSCRIPT;
     if (strstr(body, "audio.tts_end")) return PAE_TTS_END;
-    if (strstr(body, "audio.error")) return PAE_ERROR;
+    if (strstr(body, "audio.error")) {
+        return strstr(body, "\"client_too_old\"") ? PAE_CLIENT_TOO_OLD : PAE_ERROR;
+    }
     return PAE_UNKNOWN;
 }
