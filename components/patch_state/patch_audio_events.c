@@ -14,3 +14,15 @@ pae_kind_t pae_classify(const char *body) {
     }
     return PAE_UNKNOWN;
 }
+
+bool pae_state_name(const char *body, char *out, size_t n) {
+    if (!body || !out || n == 0) return false;
+    const char *st = strstr(body, "\"state\":\"");
+    if (!st) return false;
+    st += 9;
+    size_t len = strcspn(st, "\"");
+    if (len == 0 || len >= n) return false;
+    memcpy(out, st, len);
+    out[len] = '\0';
+    return true;
+}

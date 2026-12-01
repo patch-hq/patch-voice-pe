@@ -785,13 +785,8 @@ static void text_dispatch_task(void *arg) {
         } else if (kind == PAE_STATE) {
             atomic_store(&s_host_ready, true);
             if (s_cfg.on_state) {
-                const char *st = strstr(body, "\"state\":\"");
-                if (st) {
-                    char name[16] = {0};
-                    st += 9;
-                    size_t n = strcspn(st, "\"");
-                    if (n < sizeof name) { memcpy(name, st, n); s_cfg.on_state(name, s_cfg.user); }
-                }
+                char name[16];
+                if (pae_state_name(body, name, sizeof name)) s_cfg.on_state(name, s_cfg.user);
             }
         } else if (kind == PAE_TRANSCRIPT) {
             bool meaningful = !strstr(body, "\"text\":\"\"") && !strstr(body, "\"addressed\":false");
