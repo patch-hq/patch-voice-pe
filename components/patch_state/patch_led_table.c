@@ -19,6 +19,7 @@ plp_descriptor_t plp_for_state(pds_state_t s) {
         case PDS_STATE_DISCONNECTED:   d = (plp_descriptor_t){128,  0,  0, PLP_SLOW_RED_PULSE }; break;
         case PDS_STATE_PAIRING_IN_PROGRESS: d = (plp_descriptor_t){  0, 80,255, PLP_BLUE_ROTATE }; break;
         case PDS_STATE_PAIRING_FAILED: d = (plp_descriptor_t){255,  0,255, PLP_MAGENTA_DOUBLE_PULSE }; break;
+        case PDS_STATE_UPDATE_REQUIRED: d = (plp_descriptor_t){255,100,  0, PLP_MAGENTA_DOUBLE_PULSE }; break;
     }
     return d;
 }

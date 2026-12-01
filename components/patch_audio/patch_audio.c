@@ -799,6 +799,10 @@ static void text_dispatch_task(void *arg) {
         } else if (kind == PAE_TTS_END) {
             atomic_store(&s_tts_flush, true);
             if (s_cfg.on_tts_ended) s_cfg.on_tts_ended(s_cfg.user);
+        } else if (kind == PAE_CLIENT_TOO_OLD) {
+            ESP_LOGE(TAG, "patch refused this firmware as too old: %s", body);
+            if (s_cfg.on_client_too_old) s_cfg.on_client_too_old(s_cfg.user);
+            if (s_ws) esp_websocket_client_close(s_ws, pdMS_TO_TICKS(100));
         } else if (kind == PAE_ERROR) {
             ESP_LOGE(TAG, "audio error from daemon: %s", body);
             if (s_ws) esp_websocket_client_close(s_ws, pdMS_TO_TICKS(100));

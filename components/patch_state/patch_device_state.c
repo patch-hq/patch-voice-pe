@@ -81,6 +81,7 @@ const char *pds_state_str(pds_state_t s) {
         case PDS_STATE_MUTED:           return "muted";
         case PDS_STATE_PAIRING_IN_PROGRESS: return "pairing-in-progress";
         case PDS_STATE_PAIRING_FAILED:  return "pairing-failed";
+        case PDS_STATE_UPDATE_REQUIRED: return "update-required";
     }
     return NULL;
 }

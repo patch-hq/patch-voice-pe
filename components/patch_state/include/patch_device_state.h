@@ -26,6 +26,7 @@ typedef enum {
     PDS_STATE_MUTED,             // Hardware mute switch on — solid red.
     PDS_STATE_PAIRING_IN_PROGRESS, // QR/BLE pairing handshake running — blue rotation.
     PDS_STATE_PAIRING_FAILED,    // Pairing handshake failed — magenta double pulse.
+    PDS_STATE_UPDATE_REQUIRED,   // Patch refused this firmware as too old — orange double pulse until updated.
 } pds_state_t;
 
 // Inputs.

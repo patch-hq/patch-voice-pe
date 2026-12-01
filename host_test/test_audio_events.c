@@ -15,6 +15,7 @@ static void test_other_events(void) {
     ASSERT_EQ_INT(pae_classify("{\"type\":\"audio.state\",\"state\":\"listening\"}"), PAE_STATE);
     ASSERT_EQ_INT(pae_classify("{\"type\":\"audio.transcript_final\",\"text\":\"hi\"}"), PAE_TRANSCRIPT);
     ASSERT_EQ_INT(pae_classify("{\"type\":\"audio.error\",\"code\":\"x\"}"), PAE_ERROR);
+    ASSERT_EQ_INT(pae_classify("{\"type\":\"audio.error\",\"code\":\"client_too_old\",\"message\":\"client too old, update (sent x)\"}"), PAE_CLIENT_TOO_OLD);
     ASSERT_EQ_INT(pae_classify("{\"type\":\"audio.heartbeat\"}"), PAE_UNKNOWN);
     ASSERT_EQ_INT(pae_classify(NULL), PAE_UNKNOWN);
 }
