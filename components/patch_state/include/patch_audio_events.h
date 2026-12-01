@@ -2,6 +2,9 @@
 // the host tests can pin what each one means.
 #pragma once
 
+#include <stdbool.h>
+#include <stddef.h>
+
 typedef enum {
     PAE_UNKNOWN = 0,
     PAE_TTS_CHUNK,      // reply audio starts
@@ -14,3 +17,7 @@ typedef enum {
 } pae_kind_t;
 
 pae_kind_t pae_classify(const char *body);
+
+// The `state` of an audio.state event ("listening", "thinking", ...) copied
+// into `out`. False when the body has none or it does not fit.
+bool pae_state_name(const char *body, char *out, size_t n);

@@ -20,10 +20,22 @@ static void test_other_events(void) {
     ASSERT_EQ_INT(pae_classify(NULL), PAE_UNKNOWN);
 }
 
+static void test_state_name(void) {
+    char n[16];
+    ASSERT_TRUE(pae_state_name("{\"type\":\"audio.state\",\"sessionId\":\"s\",\"state\":\"listening\"}", n, sizeof n));
+    ASSERT_EQ_INT(strcmp(n, "listening"), 0);
+    ASSERT_TRUE(pae_state_name("{\"state\":\"thinking\"}", n, sizeof n));
+    ASSERT_EQ_INT(strcmp(n, "thinking"), 0);
+    ASSERT_TRUE(!pae_state_name("{\"type\":\"audio.state\"}", n, sizeof n));
+    ASSERT_TRUE(!pae_state_name("{\"state\":\"a-state-name-too-long\"}", n, sizeof n));
+    ASSERT_TRUE(!pae_state_name(NULL, n, sizeof n));
+}
+
 int main(void) {
     fprintf(stderr, "test_audio_events:\n");
     TEST_RUN(test_barge_in_is_its_own_event);
     TEST_RUN(test_other_events);
+    TEST_RUN(test_state_name);
     fprintf(stderr, "all passed\n");
     return 0;
 }

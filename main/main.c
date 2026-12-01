@@ -390,9 +390,21 @@ done:
     vTaskDelete(NULL);
 }
 
+// Wait out the quiet: the user answers within the follow-up window or the
+// session ends. Started when a reply ends and whenever Patch reports the
+// session listening with nothing playing, so a turn that was never answered
+// (words not for Patch, a tool call with nothing to say, an announcement that
+// failed) cannot leave the device listening for good.
+static void start_followup(void) {
+    if (s_followup_running) return;
+    s_followup_running = true;
+    if (xTaskCreate(followup_task, "followup", 3072, NULL, 4, NULL) != pdPASS) s_followup_running = false;
+}
+
 static void on_session_state(const char *state, void *u) {
     (void)u;
     if (strcmp(state, "thinking") == 0) patch_led_set_phase(PLED_PHASE_THINKING);
+    else if (strcmp(state, "listening") == 0 && !s_tts_active) start_followup();
 }
 
 static void on_transcript(bool meaningful, void *u) {
@@ -423,10 +435,7 @@ static void on_tts_ended(void *u) {
     (void)u;
     pds_dispatch(&s_state, PDS_EV_TTS_ENDED);
     s_tts_active = false;
-    if (!s_followup_running) {
-        s_followup_running = true;
-        if (xTaskCreate(followup_task, "followup", 3072, NULL, 4, NULL) != pdPASS) s_followup_running = false;
-    }
+    start_followup();
     render_state();
 }
 static void on_audio_session_closed(void *u) {
