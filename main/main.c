@@ -247,6 +247,7 @@ static void on_control_link_down(void *user) {
 
 static bool get_muted_cb(void *user) { (void)user; return patch_button_is_muted(); }
 
+static volatile bool s_host_listening = false;
 static void open_audio_session_now(void) {
     if (s_active_session_id[0] == '\0') return;
     patch_audio_session_cfg_t cfg = {
@@ -343,7 +344,6 @@ static void on_control_inbound(const pcf_inbound_t *f, void *user) {
 // user to carry on, showing the draining ring, then ends the session. Patch's
 // state says whether the user is speaking; the device never judges it from its
 // own mic, so a slow answer, a hoover or a cough never reopens it.
-static volatile bool s_host_listening = false;
 static volatile uint32_t s_host_state_epoch = 0;
 
 static bool reply_playing(void);
