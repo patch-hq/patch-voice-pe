@@ -29,6 +29,7 @@ static volatile pled_phase_t s_phase = PLED_PHASE_NONE;
 static volatile int64_t s_phase_since_us = 0;
 static float (*s_level_fn)(void) = NULL;
 static volatile int s_followup_ms = 5000;
+static pled_timer_t (*s_timer_fn)(float *) = NULL;
 static float s_voice_env = 0.0f;
 static volatile int s_level = 0, s_level_max = 10;
 static volatile int64_t s_level_until_us = 0;
@@ -93,6 +94,23 @@ static void render_double_pulse(uint8_t r, uint8_t g, uint8_t b, int frame) {
     if (k_q8 < 0) k_q8 = 0;
     if (k_q8 > 255) k_q8 = 255;
     render_solid(scale(r, (uint8_t)k_q8), scale(g, (uint8_t)k_q8), scale(b, (uint8_t)k_q8));
+}
+
+// The timer ring: amber LEDs left of the whole, the last one dimming as it goes.
+static void render_countdown(float fraction) {
+    float left = fraction * LED_COUNT;
+    render_off();
+    for (int i = 0; i < LED_COUNT; i++) {
+        float k = left - (float)i;
+        if (k >= 1.0f) put(i, 200, 110, 0);
+        else if (k > 0.0f) put(i, (uint8_t)(200 * k), (uint8_t)(110 * k), 0);
+    }
+}
+
+// The alarm: the whole ring flashing, half a second on and half off.
+static void render_alarm(int frame) {
+    if ((frame / (TICK_HZ / 2)) % 2 == 0) render_solid(255, 140, 0);
+    else render_off();
 }
 
 static void push_to_strip(void) {
@@ -176,6 +194,22 @@ static void renderer_task(void *arg) {
             case PLP_BLUE_ROTATE:    render_rotate(d.r, d.g, d.b, frame / 4); break;
             case PLP_MAGENTA_DOUBLE_PULSE: render_double_pulse(d.r, d.g, d.b, frame); break;
         }
+        bool alarm = false;
+        if (s_timer_fn && cur != PDS_STATE_PAIRING_IN_PROGRESS && cur != PDS_STATE_PAIRING_FAILED &&
+            cur != PDS_STATE_UPDATE_REQUIRED) {
+            float fraction = 0.0f;
+            switch (s_timer_fn(&fraction)) {
+                case PLED_TIMER_ALARM:
+                    render_alarm(frame);
+                    alarm = true;
+                    break;
+                case PLED_TIMER_COUNTDOWN:
+                    if (cur == PDS_STATE_IDLE && !phased) render_countdown(fraction);
+                    break;
+                case PLED_TIMER_NONE:
+                    break;
+            }
+        }
         if (esp_timer_get_time() < s_level_until_us) {
             // Volume overlay: one lit LED per step of the level, the rest off.
             int lit = (s_level * LED_COUNT + s_level_max / 2) / s_level_max;
@@ -189,7 +223,7 @@ static void renderer_task(void *arg) {
         }
         // Static patterns can tick at half-rate — we still need to wake to
         // notice s_state changes promptly, but 30 Hz is plenty for that.
-        int delay_ms = plp_is_animated(d.pattern) ? (1000 / TICK_HZ) : (1000 / (TICK_HZ / 2));
+        int delay_ms = (alarm || plp_is_animated(d.pattern)) ? (1000 / TICK_HZ) : (1000 / (TICK_HZ / 2));
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
         frame++;
     }
@@ -242,5 +276,6 @@ void patch_led_set_phase(pled_phase_t phase) {
     if (phase == PLED_PHASE_SPEAKING && s_phase != PLED_PHASE_SPEAKING) s_voice_env = 0.0f;
     s_phase = phase;
 }
+void patch_led_set_timer_source(pled_timer_t (*source)(float *fraction)) { s_timer_fn = source; }
 void patch_led_set_level_source(float (*level)(void)) { s_level_fn = level; }
 void patch_led_set_followup_ms(int ms) { s_followup_ms = ms > 0 ? ms : 5000; }

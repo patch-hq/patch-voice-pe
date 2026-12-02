@@ -95,6 +95,7 @@ add_library(patch_state STATIC
     ${STATE_DIR}/patch_tts_render.c
     ${STATE_DIR}/patch_audio_events.c
     ${STATE_DIR}/patch_followup.c
+    ${STATE_DIR}/patch_timers.c
 )
 
 # Button-press classifier — pure C, no FreeRTOS / ESP-IDF deps. Lives in
@@ -123,6 +124,7 @@ add_patch_test(test_audio_session_start)
 add_patch_test(test_tts_render)
 add_patch_test(test_audio_events)
 add_patch_test(test_followup)
+add_patch_test(test_timers)
 
 add_executable(test_button test_button.c)
 target_link_libraries(test_button PRIVATE patch_press)

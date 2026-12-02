@@ -40,6 +40,8 @@ bool patch_control_send_ring_accepted(void);
 bool patch_control_send_ring_dismissed(void);
 bool patch_control_send_mute_changed(bool muted);
 
+bool patch_control_send_timer_stopped(const char *timer_id);
+
 bool patch_control_is_linked(void);
 
 #ifdef __cplusplus

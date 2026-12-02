@@ -27,6 +27,9 @@ extern "C" {
 #define PCF_FW_VERSION_MAX 32
 #define PCF_MESSAGE_MAX 256
 #define PCF_REASON_MAX 32
+#define PCF_TIMER_ID_MAX 32
+// Most timers a `timers` frame can carry; any more is a protocol error, not truncated.
+#define PCF_TIMERS_MAX 8
 // Daemon-minted per-session voice token, pushed to the device in the
 // control-plane session_start frame (spec/16 §Wire protocol "Voice-token
 // delivery"). It is a base64url JWT carrying accountId/surfaceId/sessionId/
@@ -50,6 +53,7 @@ typedef enum {
     PCF_FRAME_RING,
     PCF_FRAME_LED,
     PCF_FRAME_ERROR,
+    PCF_FRAME_TIMERS,
 } pcf_frame_kind_t;
 
 typedef enum {
@@ -64,6 +68,16 @@ typedef enum {
     PCF_SESSION_END_USER_BUTTON,
     PCF_SESSION_END_AGENT_FINISHED,
 } pcf_session_end_reason_t;
+
+// One entry of a `timers` frame (spec/16 § Timers and alarms).
+typedef struct {
+    char id[PCF_TIMER_ID_MAX];
+    bool ringing;     // state "ringing"; otherwise "running"
+    bool own;         // this device set it
+    bool alarm;       // kind "alarm"; otherwise "timer"
+    int64_t ends_at_ms;   // server clock, epoch ms
+    int64_t total_ms;
+} pcf_timer_t;
 
 typedef struct {
     pcf_frame_kind_t kind;
@@ -91,6 +105,10 @@ typedef struct {
     pcf_led_hint_t led_hint;
     // error
     char error_message[PCF_MESSAGE_MAX];
+    // timers: every live timer, with the server's clock when it was sent
+    int64_t server_now_ms;
+    int timer_count;
+    pcf_timer_t timers[PCF_TIMERS_MAX];
 } pcf_inbound_t;
 
 // ---- Encoders (device → host) ----
@@ -116,6 +134,10 @@ pcf_status_t pcf_encode_ring_dismissed(char *out, size_t out_cap, size_t *writte
 // Encode { type:"mute_changed", muted }
 pcf_status_t pcf_encode_mute_changed(char *out, size_t out_cap, size_t *written,
                                      bool muted);
+
+// Encode { type:"timer_stopped", timerId }
+pcf_status_t pcf_encode_timer_stopped(char *out, size_t out_cap, size_t *written,
+                                      const char *timer_id);
 
 // ---- Audio-plane session-start envelope (device → host, audio WSS) ----
 //

@@ -23,10 +23,13 @@ The device restarts and connects. To remove it, revoke it in the same Patch sett
 | White glow following the voice | Speaking                                  |
 | White ring draining away       | Open for a follow-up, no wake word needed |
 | Solid red                      | Muted (switch on the side)                |
+| Amber ring draining away       | A timer you set is running                |
+| Amber ring flashing + alarm    | A timer or alarm is ringing               |
 | Slow red pulse                 | Can't reach Patch                         |
 | Blue spinning                  | Not set up yet                            |
 
 - Talk over it, say "Hey Patch" or press the button while it is speaking to interrupt it. Talking over it keeps the session open and it carries on listening; the other two start a fresh one.
+- Press the button or say "Hey Jarvis" to stop a ringing timer or alarm. Set and change timers by asking Patch.
 - Turn the dial to change the volume (0 to 10, remembered across restarts).
 - Hold the button for 10 seconds to forget the server and token.
 

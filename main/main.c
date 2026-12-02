@@ -22,6 +22,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -39,6 +40,7 @@
 #include "patch_device_state.h"
 #include "patch_followup.h"
 #include "patch_ring_fsm.h"
+#include "patch_timers.h"
 #include "patch_led.h"
 #include "patch_button.h"
 #include "patch_audio.h"
@@ -229,6 +231,95 @@ static void ring_tick_cb(TimerHandle_t t) {
     }
 }
 
+
+// ---------- timers and alarms ----------------------------------------------
+//
+// Patch keeps the timers; every `timers` frame replaces the list here. The ring
+// counts down the nearest timer this device set, and a ringing one flashes the
+// ring and sounds the alarm until it is stopped: the button, or the wake word
+// ("Hey Jarvis"), which is the voice stop. Stopping tells Patch, which drops
+// the timer and sends the new list. A conversation owns the speaker, so an alarm
+// waits for it to end.
+
+static ptm_t s_timers;
+static SemaphoreHandle_t s_timers_lock;
+static volatile bool s_alarm_sounding = false;
+
+static int64_t mono_ms(void) { return esp_timer_get_time() / 1000; }
+
+// Read by the LED renderer every frame.
+static pled_timer_t timer_ring_source(float *fraction) {
+    xSemaphoreTake(s_timers_lock, portMAX_DELAY);
+    ptm_view_t v = ptm_view(&s_timers, mono_ms());
+    xSemaphoreGive(s_timers_lock);
+    switch (v.mode) {
+        case PTM_ALARM:
+            return patch_audio_session_active() ? PLED_TIMER_NONE : PLED_TIMER_ALARM;
+        case PTM_COUNTDOWN:
+            *fraction = v.fraction;
+            return PLED_TIMER_COUNTDOWN;
+        case PTM_NONE:
+            break;
+    }
+    return PLED_TIMER_NONE;
+}
+
+// Make the speaker match the timers: sounding while one rings here and no
+// conversation has the speaker, quiet otherwise.
+static void timers_sync_sound(void) {
+    xSemaphoreTake(s_timers_lock, portMAX_DELAY);
+    ptm_view_t v = ptm_view(&s_timers, mono_ms());
+    xSemaphoreGive(s_timers_lock);
+    bool want = v.mode == PTM_ALARM && !patch_audio_session_active();
+    if (want && !s_alarm_sounding) {
+        s_alarm_sounding = true;
+        patch_audio_ringtone_start();
+    } else if (!want && s_alarm_sounding) {
+        s_alarm_sounding = false;
+        patch_audio_ringtone_stop();
+    }
+}
+
+// The speaker is free about a second after a session closes (its feeder cuts the amp).
+static void alarm_resume_task(void *arg) {
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    timers_sync_sound();
+    vTaskDelete(NULL);
+}
+
+// Stop what is ringing here and tell Patch. False when nothing was sounding.
+static bool timers_stop_alarm(void) {
+    if (!s_alarm_sounding) return false;
+    char ids[PCF_TIMERS_MAX][PCF_TIMER_ID_MAX];
+    xSemaphoreTake(s_timers_lock, portMAX_DELAY);
+    int n = ptm_stop_ringing(&s_timers, ids, PCF_TIMERS_MAX);
+    xSemaphoreGive(s_timers_lock);
+    timers_sync_sound();
+    for (int i = 0; i < n; i++) {
+        ESP_LOGI(TAG, "timer %s stopped here", ids[i]);
+        if (!patch_control_send_timer_stopped(ids[i]))
+            ESP_LOGW(TAG, "timer %s: Patch not told (link down); it is told on reconnect", ids[i]);
+    }
+    return n > 0;
+}
+
+static void timers_on_frame(const pcf_inbound_t *f) {
+    char again[PCF_TIMERS_MAX][PCF_TIMER_ID_MAX];
+    int n_again = 0;
+    xSemaphoreTake(s_timers_lock, portMAX_DELAY);
+    ptm_apply(&s_timers, f, mono_ms());
+    // A timer stopped here while the link was down is still ringing for Patch: say so again.
+    for (int i = 0; i < s_timers.count; i++) {
+        if (s_timers.e[i].ringing && s_timers.e[i].silenced)
+            memcpy(again[n_again++], s_timers.e[i].id, PCF_TIMER_ID_MAX);
+    }
+    xSemaphoreGive(s_timers_lock);
+    ESP_LOGI(TAG, "control: timers=%d", f->timer_count);
+    for (int i = 0; i < n_again; i++) patch_control_send_timer_stopped(again[i]);
+    timers_sync_sound();
+}
+
 // ---------- control link callbacks -----------------------------------------
 
 static void on_control_link_up(void *user) {
@@ -241,7 +332,7 @@ static void on_control_link_down(void *user) {
     (void)user;
     pds_dispatch(&s_state, PDS_EV_LINK_DOWN);
     render_state();
-    patch_audio_ringtone_stop();
+    if (!s_alarm_sounding) patch_audio_ringtone_stop();  // a timer alarm rings on without Patch
     if (patch_audio_session_active()) patch_audio_session_stop("user-button");
 }
 
@@ -276,6 +367,10 @@ static void open_audio_session_now(void) {
     s_session_gen++;
     s_tts_active = false;
     s_host_listening = false;
+    if (s_alarm_sounding) {  // the conversation takes the speaker
+        s_alarm_sounding = false;
+        patch_audio_ringtone_stop();
+    }
     patch_audio_session_start(&cfg);
     if (xTaskCreate(followup_task, "followup", 3072, (void *)(uintptr_t)s_session_gen, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "no memory for the follow-up wait: ending the session");
@@ -328,6 +423,9 @@ static void on_control_inbound(const pcf_inbound_t *f, void *user) {
             // covers idle/listening/agent-speaking/ringing, so we treat the
             // hint as informational only (logged).
             ESP_LOGI(TAG, "control: led hint=%d", (int)f->led_hint);
+            break;
+        case PCF_FRAME_TIMERS:
+            timers_on_frame(f);
             break;
         case PCF_FRAME_ERROR:
             ESP_LOGE(TAG, "control: error from daemon: %s", f->error_message);
@@ -429,6 +527,7 @@ static void on_audio_session_closed(void *u) {
     patch_led_set_phase(PLED_PHASE_NONE);
     if (!patch_button_is_muted()) patch_wakeword_resume();
     render_state();
+    xTaskCreate(alarm_resume_task, "alarm-resume", 3072, NULL, 3, NULL);
 }
 
 
@@ -468,6 +567,7 @@ static void barge_in(const char *why) {
 
 static void on_wake_word(void *u) {
     (void)u;
+    if (timers_stop_alarm()) return;  // "Hey Jarvis" is how an alarm is stopped by voice
     if (patch_button_is_muted() || !patch_control_is_linked()) return;
     if (patch_audio_session_active()) {
         if (reply_playing()) barge_in("wake word");
@@ -486,7 +586,9 @@ static void on_button(pb_event_t ev, void *user) {
     int64_t now_ms = (int64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
     switch (ev) {
         case PB_EV_SHORT_PRESS:
-            if (s_state.state == PDS_STATE_RINGING) {
+            if (timers_stop_alarm()) {
+                // the button stops an alarm and nothing else
+            } else if (s_state.state == PDS_STATE_RINGING) {
                 if (prf_on_accept(&s_ring) == PRF_OUT_RING_ACCEPTED) {
                     patch_audio_ringtone_stop();  // silence the chime before the session opens
                     patch_control_send_ring_accepted();
@@ -831,7 +933,11 @@ void app_main(void) {
 
     pds_init(&s_state);
     prf_init(&s_ring);
+    ptm_init(&s_timers);
+    s_timers_lock = xSemaphoreCreateMutex();
+    configASSERT(s_timers_lock);
     patch_led_init();
+    patch_led_set_timer_source(timer_ring_source);
     render_state();
 
     // The Wi-Fi driver must be initialised before EITHER branch — the BLE
