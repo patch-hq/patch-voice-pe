@@ -798,6 +798,8 @@ static void text_dispatch_task(void *arg) {
             ESP_LOGE(TAG, "patch refused this firmware as too old: %s", body);
             if (s_cfg.on_client_too_old) s_cfg.on_client_too_old(s_cfg.user);
             if (s_ws) esp_websocket_client_close(s_ws, pdMS_TO_TICKS(100));
+        } else if (kind == PAE_NOTICE) {
+            ESP_LOGW(TAG, "notice from patch, carrying on: %s", body);
         } else if (kind == PAE_ERROR) {
             ESP_LOGE(TAG, "audio error from daemon: %s", body);
             if (s_ws) esp_websocket_client_close(s_ws, pdMS_TO_TICKS(100));
