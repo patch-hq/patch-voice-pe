@@ -37,6 +37,7 @@
 #include <stdlib.h>
 
 #include "patch_device_state.h"
+#include "patch_followup.h"
 #include "patch_ring_fsm.h"
 #include "patch_led.h"
 #include "patch_button.h"
@@ -77,6 +78,8 @@ static void on_session_state(const char *state, void *user);
 static void on_audio_session_closed(void *user);
 static void render_state(void);
 static void on_client_too_old(void *user);
+static void followup_task(void *arg);
+static void end_session_now(const char *why);
 
 // Conversation state shared by the audio callbacks, follow-up timer and interruption.
 static volatile bool s_tts_active = false;
@@ -271,7 +274,12 @@ static void open_audio_session_now(void) {
     };
     s_session_gen++;
     s_tts_active = false;
+    s_host_listening = false;
     patch_audio_session_start(&cfg);
+    if (xTaskCreate(followup_task, "followup", 3072, (void *)(uintptr_t)s_session_gen, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "no memory for the follow-up wait: ending the session");
+        end_session_now("no follow-up task");
+    }
     patch_led_set_phase(PLED_PHASE_LISTENING);
     pds_dispatch(&s_state, PDS_EV_AUDIO_SESSION_OPENED);
     // The wake word stays on during the session: saying it while a reply
@@ -330,17 +338,15 @@ static void on_control_inbound(const pcf_inbound_t *f, void *user) {
 
 // ---------- audio callbacks -------------------------------------------------
 
-// After a reply the session stays open FOLLOWUP_MS for a follow-up. The host
-// doesn't tell the device when the user starts talking, so the device watches
-// its own mic level; if nobody speaks in the window the session ends and only
-// the wake word opens a new one.
-#define SPEECH_PEAK 5000          // mic frame peak that counts as someone talking
-#define SPEECH_POLLS 3            // consecutive 50 ms polls above it
-#define TRANSCRIPT_WAIT_MS 20000  // after speech, how long to wait for the host's transcript
-static volatile uint32_t s_tts_epoch = 0;
-static volatile bool s_followup_running = false;
-static volatile uint32_t s_transcript_epoch = 0;
-static volatile bool s_last_transcript_meaningful = false;
+// The follow-up wait (patch_followup.h): whenever Patch reports the session
+// listening and nothing is left to play, the device waits s_followup_ms for the
+// user to carry on, showing the draining ring, then ends the session. Patch's
+// state says whether the user is speaking; the device never judges it from its
+// own mic, so a slow answer, a hoover or a cough never reopens it.
+static volatile bool s_host_listening = false;
+static volatile uint32_t s_host_state_epoch = 0;
+
+static bool reply_playing(void);
 
 static void end_session_now(const char *why) {
     if (!patch_audio_session_active()) return;
@@ -350,73 +356,43 @@ static void end_session_now(const char *why) {
 }
 
 static void followup_task(void *arg) {
-    (void)arg;
-    const uint32_t gen = s_session_gen;
-#define SESSION_GONE() (!patch_audio_session_active() || s_session_gen != gen)
-    // Let the whole reply play, including any further pieces of it.
-    for (;;) {
-        uint32_t epoch = s_tts_epoch;
-        for (int i = 0; i < 300 && patch_audio_playback_pending() > 0; i++) vTaskDelay(pdMS_TO_TICKS(100));
-        vTaskDelay(pdMS_TO_TICKS(600));
-        if (SESSION_GONE()) goto done;
-        if (!s_tts_active && epoch == s_tts_epoch && patch_audio_playback_pending() == 0) break;
-    }
-    patch_audio_reset_reply_mic_peak();
-    patch_led_set_phase(PLED_PHASE_FOLLOWUP);
-    uint32_t t_epoch = s_transcript_epoch;
-    uint32_t tts_epoch = s_tts_epoch;
-    int above = 0;
-    bool spoke = false;
-    for (int waited = 0; waited < s_followup_ms; waited += 50) {
+    const uint32_t gen = (uint32_t)(uintptr_t)arg;
+    pfu_t f;
+    pfu_init(&f, s_followup_ms);
+    while (patch_audio_session_active() && s_session_gen == gen) {
         vTaskDelay(pdMS_TO_TICKS(50));
-        if (SESSION_GONE() || s_tts_epoch != tts_epoch) goto done;
-        if (s_transcript_epoch != t_epoch) { spoke = true; break; }  // host already heard something
-        above = patch_audio_mic_peak() > SPEECH_PEAK ? above + 1 : 0;
-        if (above >= SPEECH_POLLS) { spoke = true; break; }
-    }
-    if (!spoke) { end_session_now("no follow-up"); goto done; }
-    patch_led_set_phase(PLED_PHASE_LISTENING);
-    for (int waited = 0; waited < TRANSCRIPT_WAIT_MS; waited += 100) {
-        if (SESSION_GONE() || s_tts_epoch != tts_epoch) goto done;
-        if (s_transcript_epoch != t_epoch) {
-            if (!s_last_transcript_meaningful) end_session_now("follow-up wasn't for us");
-            goto done;  // meaningful: on_transcript already moved to thinking
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        switch (pfu_tick(&f, now_ms, s_host_listening, s_host_state_epoch, reply_playing())) {
+            case PFU_WAIT_STARTED:
+                patch_audio_reset_reply_mic_peak();
+                patch_led_set_phase(PLED_PHASE_FOLLOWUP);
+                break;
+            case PFU_END_SESSION:
+                end_session_now("no follow-up");
+                break;
+            case PFU_WAIT_STOPPED:  // the state that stopped it paints its own phase
+            case PFU_NONE:
+                break;
         }
-        vTaskDelay(pdMS_TO_TICKS(100));
     }
-    end_session_now("no transcript after speech");
-done:
-    s_followup_running = false;
     vTaskDelete(NULL);
-}
-
-// Wait out the quiet: the user answers within the follow-up window or the
-// session ends. Started when a reply ends and whenever Patch reports the
-// session listening with nothing playing, so a turn that was never answered
-// (words not for Patch, a tool call with nothing to say, an announcement that
-// failed) cannot leave the device listening for good.
-static void start_followup(void) {
-    if (s_followup_running) return;
-    s_followup_running = true;
-    if (xTaskCreate(followup_task, "followup", 3072, NULL, 4, NULL) != pdPASS) s_followup_running = false;
 }
 
 static void on_session_state(const char *state, void *u) {
     (void)u;
+    s_host_listening = strcmp(state, "listening") == 0;
+    s_host_state_epoch++;
     if (strcmp(state, "thinking") == 0) patch_led_set_phase(PLED_PHASE_THINKING);
-    else if (strcmp(state, "listening") == 0 && !s_tts_active) start_followup();
+    else if (strcmp(state, "transcribing") == 0) patch_led_set_phase(PLED_PHASE_LISTENING);
 }
 
 static void on_transcript(bool meaningful, void *u) {
     (void)u;
-    s_last_transcript_meaningful = meaningful;
-    s_transcript_epoch++;
     if (meaningful) patch_led_set_phase(PLED_PHASE_THINKING);
 }
 
 static void on_tts_started(void *u) {
     (void)u;
-    s_tts_epoch++;
     s_tts_active = true;
     patch_led_set_phase(PLED_PHASE_SPEAKING);
     pds_dispatch(&s_state, PDS_EV_TTS_STARTED);
@@ -435,7 +411,6 @@ static void on_tts_ended(void *u) {
     (void)u;
     pds_dispatch(&s_state, PDS_EV_TTS_ENDED);
     s_tts_active = false;
-    start_followup();
     render_state();
 }
 static void on_audio_session_closed(void *u) {
