@@ -142,7 +142,7 @@ void patch_control_start(const patch_control_cfg_t *cfg) {
         .network_timeout_ms = 30000,          // upper bound on backoff (spec/12)
         .ping_interval_sec = 20,
         .pingpong_timeout_sec = 10,
-        .buffer_size = 2048,
+        .buffer_size = 4096,  // a timers frame carries every timer's label
         .disable_auto_reconnect = false,
         // Match the audio WSS: the default 4 KB websocket_task stack is tight
         // once the inbound handler decodes a session_start frame (which now
@@ -192,6 +192,12 @@ bool patch_control_send_ring_dismissed(void) {
 bool patch_control_send_mute_changed(bool muted) {
     char buf[64]; size_t n = 0;
     if (pcf_encode_mute_changed(buf, sizeof buf, &n, muted) != PCF_OK) return false;
+    return send_text_frame(buf, n);
+}
+
+bool patch_control_send_timer_stopped(const char *timer_id) {
+    char buf[128]; size_t n = 0;
+    if (pcf_encode_timer_stopped(buf, sizeof buf, &n, timer_id) != PCF_OK) return false;
     return send_text_frame(buf, n);
 }
 

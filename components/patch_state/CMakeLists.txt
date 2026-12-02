@@ -10,6 +10,7 @@ idf_component_register(
         "patch_tts_render.c"
         "patch_audio_events.c"
         "patch_followup.c"
+        "patch_timers.c"
     INCLUDE_DIRS
         "include"
     REQUIRES

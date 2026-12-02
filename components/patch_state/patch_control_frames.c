@@ -173,6 +173,16 @@ pcf_status_t pcf_encode_audio_session_start(char *out, size_t out_cap,
     return w_finish(&w, written);
 }
 
+pcf_status_t pcf_encode_timer_stopped(char *out, size_t out_cap, size_t *written,
+                                      const char *timer_id) {
+    if (!out || !timer_id || timer_id[0] == '\0') return PCF_ERR_PARSE;
+    pcf_writer_t w; w_init(&w, out, out_cap);
+    w_puts(&w, "{\"type\":\"timer_stopped\",\"timerId\":");
+    w_quote(&w, timer_id);
+    w_putc(&w, '}');
+    return w_finish(&w, written);
+}
+
 // ---------- decoder --------------------------------------------------------
 //
 // Tiny JSON parser sufficient for the host→device frame shapes we accept.
@@ -352,6 +362,78 @@ static bool r_uint(pcf_reader_t *r, int *out) {
     return true;
 }
 
+// A non-negative integer of at most 15 digits (epoch milliseconds).
+static bool r_u64(pcf_reader_t *r, int64_t *out) {
+    r_skip_ws(r);
+    int64_t v = 0;
+    int n = 0;
+    while (r->p < r->end && *r->p >= '0' && *r->p <= '9' && n < 15) {
+        v = v * 10 + (*r->p - '0');
+        r->p++; n++;
+    }
+    if (n == 0 || (r->p < r->end && *r->p >= '0' && *r->p <= '9')) return false;
+    *out = v;
+    return true;
+}
+
+// One timer object. Every field the device draws from is required; the label is
+// the voice's business and is skipped.
+static bool r_timer(pcf_reader_t *r, pcf_timer_t *t) {
+    if (!r_match(r, '{')) return false;
+    bool have_id = false, have_kind = false, have_ends = false, have_total = false;
+    bool have_state = false, have_own = false;
+    memset(t, 0, sizeof *t);
+    for (;;) {
+        char key[16];
+        if (!r_string(r, key, sizeof key)) return false;
+        if (!r_match(r, ':')) return false;
+        if (strcmp(key, "id") == 0) {
+            if (have_id || !r_string(r, t->id, sizeof t->id) || t->id[0] == '\0') return false;
+            have_id = true;
+        } else if (strcmp(key, "kind") == 0) {
+            char v[16];
+            if (have_kind || !r_string(r, v, sizeof v)) return false;
+            if (strcmp(v, "alarm") == 0) t->alarm = true;
+            else if (strcmp(v, "timer") != 0) return false;
+            have_kind = true;
+        } else if (strcmp(key, "state") == 0) {
+            char v[16];
+            if (have_state || !r_string(r, v, sizeof v)) return false;
+            if (strcmp(v, "ringing") == 0) t->ringing = true;
+            else if (strcmp(v, "running") != 0) return false;
+            have_state = true;
+        } else if (strcmp(key, "endsAt") == 0) {
+            if (have_ends || !r_u64(r, &t->ends_at_ms)) return false;
+            have_ends = true;
+        } else if (strcmp(key, "totalMs") == 0) {
+            if (have_total || !r_u64(r, &t->total_ms) || t->total_ms <= 0) return false;
+            have_total = true;
+        } else if (strcmp(key, "own") == 0) {
+            if (have_own || !r_bool(r, &t->own)) return false;
+            have_own = true;
+        } else {
+            if (!r_skip_value(r)) return false;
+        }
+        if (r_match(r, ',')) continue;
+        if (!r_match(r, '}')) return false;
+        break;
+    }
+    return have_id && have_kind && have_ends && have_total && have_state && have_own;
+}
+
+static bool r_timers(pcf_reader_t *r, pcf_timer_t *out, int *count) {
+    if (!r_match(r, '[')) return false;
+    *count = 0;
+    if (r_match(r, ']')) return true;
+    for (;;) {
+        if (*count >= PCF_TIMERS_MAX) return false;
+        if (!r_timer(r, &out[*count])) return false;
+        (*count)++;
+        if (r_match(r, ',')) continue;
+        return r_match(r, ']');
+    }
+}
+
 pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
     if (!json || !out) return PCF_ERR_PARSE;
     memset(out, 0, sizeof *out);
@@ -381,6 +463,11 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
     bool have_err_msg = false;
     bool have_code = false;
     bool have_err_field = false;
+    pcf_timer_t timers[PCF_TIMERS_MAX];
+    int timer_count = 0;
+    bool have_timers = false;
+    int64_t server_now = 0;
+    bool have_server_now = false;
 
     if (!r_match(&r, '}')) {
         for (;;) {
@@ -426,6 +513,14 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
                 if (have_followup) return PCF_ERR_PARSE;
                 if (!r_uint(&r, &followup_ms)) return PCF_ERR_PARSE;
                 have_followup = true;
+            } else if (strcmp(key, "timers") == 0) {
+                if (have_timers) return PCF_ERR_PARSE;
+                if (!r_timers(&r, timers, &timer_count)) return PCF_ERR_PARSE;
+                have_timers = true;
+            } else if (strcmp(key, "serverNow") == 0) {
+                if (have_server_now) return PCF_ERR_PARSE;
+                if (!r_u64(&r, &server_now)) return PCF_ERR_PARSE;
+                have_server_now = true;
             } else if (strcmp(key, "state") == 0) {
                 if (have_led) return PCF_ERR_PARSE;
                 if (!r_string(&r, led_state, sizeof led_state)) return PCF_ERR_PARSE;
@@ -509,6 +604,14 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
         else if (strcmp(led_state, "agent-speaking") == 0) out->led_hint = PCF_LED_AGENT_SPEAKING;
         else if (strcmp(led_state, "ringing") == 0)    out->led_hint = PCF_LED_RINGING;
         else return PCF_ERR_TYPE;
+        return PCF_OK;
+    }
+    if (strcmp(type, "timers") == 0) {
+        if (!have_timers || !have_server_now) return PCF_ERR_MISSING;
+        out->kind = PCF_FRAME_TIMERS;
+        out->server_now_ms = server_now;
+        out->timer_count = timer_count;
+        memcpy(out->timers, timers, sizeof(pcf_timer_t) * (size_t)timer_count);
         return PCF_OK;
     }
     if (strcmp(type, "error") == 0) {

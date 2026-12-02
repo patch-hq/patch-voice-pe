@@ -230,6 +230,73 @@ static void test_session_start_followup_ms(void) {
     ASSERT_EQ_INT(pcf_decode(bad, strlen(bad), &f), PCF_ERR_PARSE);
 }
 
+
+#define TIMERS_JSON \
+    "{\"type\":\"timers\",\"serverNow\":1780000000000,\"timers\":[" \
+    "{\"id\":\"a1b2c3d4\",\"label\":\"pasta \\\"al dente\\\"\",\"kind\":\"timer\",\"endsAt\":1780000090000," \
+    "\"totalMs\":180000,\"state\":\"running\",\"own\":true}," \
+    "{\"id\":\"e5f6\",\"label\":\"\",\"kind\":\"alarm\",\"endsAt\":1779999999000," \
+    "\"totalMs\":60000,\"state\":\"ringing\",\"own\":false}]}"
+
+static void test_decode_timers(void) {
+    pcf_inbound_t f;
+    ASSERT_EQ_INT(pcf_decode(TIMERS_JSON, strlen(TIMERS_JSON), &f), PCF_OK);
+    ASSERT_EQ_INT(f.kind, PCF_FRAME_TIMERS);
+    ASSERT_EQ_INT(f.timer_count, 2);
+    ASSERT_TRUE(f.server_now_ms == 1780000000000LL);
+    ASSERT_EQ_STR(f.timers[0].id, "a1b2c3d4");
+    ASSERT_TRUE(f.timers[0].own && !f.timers[0].ringing && !f.timers[0].alarm);
+    ASSERT_TRUE(f.timers[0].ends_at_ms == 1780000090000LL);
+    ASSERT_TRUE(f.timers[0].total_ms == 180000);
+    ASSERT_TRUE(!f.timers[1].own && f.timers[1].ringing && f.timers[1].alarm);
+}
+
+static void test_decode_timers_empty(void) {
+    const char *j = "{\"type\":\"timers\",\"serverNow\":5,\"timers\":[]}";
+    pcf_inbound_t f;
+    ASSERT_EQ_INT(pcf_decode(j, strlen(j), &f), PCF_OK);
+    ASSERT_EQ_INT(f.kind, PCF_FRAME_TIMERS);
+    ASSERT_EQ_INT(f.timer_count, 0);
+}
+
+static void test_decode_timers_rejects_bad(void) {
+    pcf_inbound_t f;
+    const char *no_now = "{\"type\":\"timers\",\"timers\":[]}";
+    ASSERT_EQ_INT(pcf_decode(no_now, strlen(no_now), &f), PCF_ERR_MISSING);
+    const char *no_list = "{\"type\":\"timers\",\"serverNow\":5}";
+    ASSERT_EQ_INT(pcf_decode(no_list, strlen(no_list), &f), PCF_ERR_MISSING);
+    // an entry missing a field the ring is drawn from
+    const char *no_own = "{\"type\":\"timers\",\"serverNow\":5,\"timers\":[{\"id\":\"x\",\"label\":\"\","
+        "\"kind\":\"timer\",\"endsAt\":9,\"totalMs\":4,\"state\":\"running\"}]}";
+    ASSERT_EQ_INT(pcf_decode(no_own, strlen(no_own), &f), PCF_ERR_PARSE);
+    const char *bad_state = "{\"type\":\"timers\",\"serverNow\":5,\"timers\":[{\"id\":\"x\",\"label\":\"\","
+        "\"kind\":\"timer\",\"endsAt\":9,\"totalMs\":4,\"state\":\"paused\",\"own\":true}]}";
+    ASSERT_EQ_INT(pcf_decode(bad_state, strlen(bad_state), &f), PCF_ERR_PARSE);
+    const char *zero_total = "{\"type\":\"timers\",\"serverNow\":5,\"timers\":[{\"id\":\"x\",\"label\":\"\","
+        "\"kind\":\"timer\",\"endsAt\":9,\"totalMs\":0,\"state\":\"running\",\"own\":true}]}";
+    ASSERT_EQ_INT(pcf_decode(zero_total, strlen(zero_total), &f), PCF_ERR_PARSE);
+}
+
+static void test_decode_timers_rejects_too_many(void) {
+    char j[2048];
+    size_t n = (size_t)snprintf(j, sizeof j, "{\"type\":\"timers\",\"serverNow\":5,\"timers\":[");
+    for (int i = 0; i < PCF_TIMERS_MAX + 1; i++) {
+        n += (size_t)snprintf(j + n, sizeof j - n,
+            "%s{\"id\":\"t%d\",\"label\":\"\",\"kind\":\"timer\",\"endsAt\":9,\"totalMs\":4,"
+            "\"state\":\"running\",\"own\":true}", i ? "," : "", i);
+    }
+    snprintf(j + n, sizeof j - n, "]}");
+    pcf_inbound_t f;
+    ASSERT_EQ_INT(pcf_decode(j, strlen(j), &f), PCF_ERR_PARSE);
+}
+
+static void test_encode_timer_stopped(void) {
+    char b[128]; size_t n = 0;
+    ASSERT_EQ_INT(pcf_encode_timer_stopped(b, sizeof b, &n, "a1b2c3d4"), PCF_OK);
+    ASSERT_EQ_STR(b, "{\"type\":\"timer_stopped\",\"timerId\":\"a1b2c3d4\"}");
+    ASSERT_EQ_INT(pcf_encode_timer_stopped(b, sizeof b, &n, ""), PCF_ERR_PARSE);
+}
+
 int main(void) {
     TEST_RUN(test_session_start_followup_ms);
     fprintf(stderr, "test_control_frames\n");
@@ -249,5 +316,10 @@ int main(void) {
     TEST_RUN(test_decode_unknown_type);
     TEST_RUN(test_decode_malformed);
     TEST_RUN(test_decode_ignores_extra_keys);
+    TEST_RUN(test_decode_timers);
+    TEST_RUN(test_decode_timers_empty);
+    TEST_RUN(test_decode_timers_rejects_bad);
+    TEST_RUN(test_decode_timers_rejects_too_many);
+    TEST_RUN(test_encode_timer_stopped);
     return 0;
 }

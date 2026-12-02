@@ -39,6 +39,15 @@ void patch_led_set_phase(pled_phase_t phase);
 void patch_led_set_level_source(float (*level)(void));
 void patch_led_set_followup_ms(int ms);
 
+/**
+ * Timers on the ring. The source is read every frame and says what to draw:
+ * nothing, a countdown (`*fraction` of the ring still lit, draining), or an
+ * alarm (the whole ring flashing). The countdown shows only while the device
+ * is idle; the alarm shows over everything but setup.
+ */
+typedef enum { PLED_TIMER_NONE = 0, PLED_TIMER_COUNTDOWN, PLED_TIMER_ALARM } pled_timer_t;
+void patch_led_set_timer_source(pled_timer_t (*source)(float *fraction));
+
 #ifdef __cplusplus
 }
 #endif
