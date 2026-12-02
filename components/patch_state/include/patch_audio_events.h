@@ -12,7 +12,8 @@ typedef enum {
     PAE_BARGE_IN,       // the user spoke over the reply: stop playing now
     PAE_STATE,          // audio.state
     PAE_TRANSCRIPT,     // audio.transcript_final
-    PAE_ERROR,          // audio.error
+    PAE_ERROR,          // audio.error that ends the session
+    PAE_NOTICE,         // audio.error the session carries on through (Patch's AUDIO_NOTICE_CODES)
     PAE_CLIENT_TOO_OLD, // audio.error code client_too_old: Patch refused this firmware
 } pae_kind_t;
 
