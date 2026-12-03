@@ -752,7 +752,7 @@ static vprintf_like_t s_log_next;
 
 static int log_tee(const char *fmt, va_list ap) {
     if (s_log_ring) {
-        char line[256];
+        char line[192];  // on the logging task's own stack: keep it small
         va_list copy;
         va_copy(copy, ap);
         int n = vsnprintf(line, sizeof line, fmt, copy);
@@ -825,6 +825,11 @@ static void diag_info(void) {
     dout("fw=%s muted=%d volume=%d linked=%d session=%d", FW_VERSION, (int)patch_button_is_muted(),
          s_volume, (int)patch_control_is_linked(), (int)patch_audio_session_active());
     dout("xmos ch0=%d ch1=%d (0 none, 1 AEC, 2 IC, 3 NS, 4 AGC)", x0, x1);
+    dout("internal ram: free=%u largest=%u lowest=%u; psram free=%u",
+         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     dout("wake: channel=%d shift=%d cutoff=%u mode=%s",
          patch_mic_pump_get_channel(PMPS_CONSUMER_WAKEWORD),
          patch_mic_pump_get_shift(PMPS_CONSUMER_WAKEWORD),
@@ -1210,12 +1215,14 @@ static void diag_remote_task(void *arg) {
         bool sent = patch_control_send_diag_result(req.id, ok, out, NULL, audio != NULL);
         free(out);
         if (audio) {
-            static unsigned char b64[DIAG_AUDIO_CHUNK_SAMPLES * 2 * 4 / 3 + 8];
+            const size_t b64_cap = DIAG_AUDIO_CHUNK_SAMPLES * 2 * 4 / 3 + 8;
+            unsigned char *b64 = heap_caps_malloc(b64_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!b64) sent = false;
             for (size_t off = 0; sent && off < audio_len; off += DIAG_AUDIO_CHUNK_SAMPLES) {
                 size_t n = audio_len - off;
                 if (n > DIAG_AUDIO_CHUNK_SAMPLES) n = DIAG_AUDIO_CHUNK_SAMPLES;
                 size_t olen = 0;
-                mbedtls_base64_encode(b64, sizeof b64, &olen, (const unsigned char *)(audio + off),
+                mbedtls_base64_encode(b64, b64_cap, &olen, (const unsigned char *)(audio + off),
                                       n * sizeof(int16_t));
                 b64[olen] = '\0';
                 sent = patch_control_send_diag_result(req.id, true, "", (const char *)b64,
@@ -1223,6 +1230,7 @@ static void diag_remote_task(void *arg) {
             }
             if (audio_len == 0 && sent)
                 sent = patch_control_send_diag_result(req.id, true, "", "", false);
+            free(b64);
             free(audio);
         }
         if (!sent) ESP_LOGW(TAG, "diag %s: answer not sent (link down?)", req.id);
@@ -1278,7 +1286,7 @@ void app_main(void) {
     patch_dial_init(on_dial, NULL);
     patch_wakeword_init(on_wake_word, NULL);
     xTaskCreate(diag_console_task, "patch-diag", 6144, NULL, 4, NULL);
-    xTaskCreate(diag_remote_task, "patch-diag-net", 6144, NULL, 4, NULL);
+    xTaskCreate(diag_remote_task, "patch-diag-net", 4096, NULL, 4, NULL);
 
     if (!provisioned || !patch_provision_wifi_configured()) {
         // Waiting to be set up over USB (the web setup page drives these

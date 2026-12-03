@@ -192,7 +192,7 @@ static esp_err_t update_post(httpd_req_t *req) {
 
 static void start_server(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.stack_size = 8192;
+    cfg.stack_size = 4096;  // the handlers keep their buffers off the stack; internal RAM is scarce
     cfg.recv_wait_timeout = 30;
     httpd_handle_t srv = NULL;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
