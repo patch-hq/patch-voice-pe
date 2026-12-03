@@ -42,6 +42,83 @@ static SemaphoreHandle_t s_state_lock = NULL;
 static pmps_t s_state;
 static TaskHandle_t s_task = NULL;
 
+// Which XMOS output channel is kept and how far its 24-bit-in-32 samples are
+// shifted down to int16 (16 = unity on the 24-bit word's top bits; each step
+// less is +6 dB). Set by diagnostics for the mic study; defaults below.
+static volatile int s_channel[PMPS_CONSUMER_COUNT] = {
+    [PMPS_CONSUMER_WAKEWORD] = PATCH_MIC_WAKE_CHANNEL, [PMPS_CONSUMER_AUDIO] = PATCH_MIC_UPLINK_CHANNEL};
+static volatile int s_shift[PMPS_CONSUMER_COUNT] = {
+    [PMPS_CONSUMER_WAKEWORD] = PATCH_MIC_WAKE_SHIFT, [PMPS_CONSUMER_AUDIO] = PATCH_MIC_UPLINK_SHIFT};
+
+// Diagnostic tap: level of every frame the pump packs (and optionally a copy),
+// whatever the consumers want, so a level read works while idle or muted.
+static struct {
+    bool on;
+    pmps_consumer_t consumer;   // whose packing is measured
+    int64_t sumsq;
+    int32_t peak;
+    uint32_t samples;
+    uint32_t clipped;
+    int16_t *cap;
+    size_t cap_max;
+    size_t cap_len;
+} s_tap;
+
+bool patch_mic_pump_set_channel(pmps_consumer_t c, int ch) {
+    if (c >= PMPS_CONSUMER_COUNT || (ch != 0 && ch != 1)) return false;
+    s_channel[c] = ch;
+    return true;
+}
+int patch_mic_pump_get_channel(pmps_consumer_t c) { return s_channel[c]; }
+bool patch_mic_pump_set_shift(pmps_consumer_t c, int shift) {
+    if (c >= PMPS_CONSUMER_COUNT || shift < 12 || shift > 20) return false;
+    s_shift[c] = shift;
+    return true;
+}
+int patch_mic_pump_get_shift(pmps_consumer_t c) { return s_shift[c]; }
+
+void patch_mic_pump_tap_begin(pmps_consumer_t consumer, int16_t *cap, size_t cap_max) {
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    memset(&s_tap, 0, sizeof s_tap);
+    s_tap.consumer = consumer;
+    s_tap.cap = cap;
+    s_tap.cap_max = cap ? cap_max : 0;
+    s_tap.on = true;
+    xSemaphoreGive(s_state_lock);
+}
+
+void patch_mic_pump_tap_end(patch_mic_tap_t *out) {
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_tap.on = false;
+    out->samples = s_tap.samples;
+    out->peak = s_tap.peak;
+    out->clipped = s_tap.clipped;
+    out->sumsq = s_tap.sumsq;
+    out->cap_len = s_tap.cap_len;
+    xSemaphoreGive(s_state_lock);
+}
+
+static void tap_feed(const int16_t *pcm, size_t n, uint32_t clipped) {
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    if (s_tap.on) {
+        for (size_t i = 0; i < n; i++) {
+            int32_t v = pcm[i];
+            s_tap.sumsq += (int64_t)v * v;
+            int32_t a = v < 0 ? -v : v;
+            if (a > s_tap.peak) s_tap.peak = a;
+        }
+        s_tap.samples += n;
+        s_tap.clipped += clipped;
+        if (s_tap.cap) {
+            size_t room = s_tap.cap_max - s_tap.cap_len;
+            size_t k = n < room ? n : room;
+            memcpy(s_tap.cap + s_tap.cap_len, pcm, k * sizeof(int16_t));
+            s_tap.cap_len += k;
+        }
+    }
+    xSemaphoreGive(s_state_lock);
+}
+
 const int16_t *patch_mic_frame_data(const patch_mic_frame_t *f) { return f ? f->pcm : NULL; }
 size_t         patch_mic_frame_samples(const patch_mic_frame_t *f) { return f ? f->samples : 0; }
 
@@ -122,8 +199,8 @@ static void pump_task(void *arg) {
     // has to host esp_websocket TLS-write paths through other tasks via
     // the queue, but here we just want predictable cache behaviour.
     // The HA Voice PE mic I2S bus is STEREO (2 × 32-bit channels per frame —
-    // see patch_audio.c rx_std). We read both channels and keep channel 0 (the
-    // primary processed mic), so the scratch buffer holds 2× int32 per mono
+    // see patch_audio.c rx_std). We read both channels and each consumer keeps
+    // the one it is set to, so the scratch buffer holds 2× int32 per mono
     // output sample.
     static const size_t I2S_CH = 2;
     int32_t *i32buf = heap_caps_malloc(PATCH_MIC_PUMP_FRAME_SAMPLES * I2S_CH * sizeof(int32_t),
@@ -169,49 +246,47 @@ static void pump_task(void *arg) {
         xSemaphoreGive(s_state_lock);
         bool any = false;
         for (int c = 0; c < PMPS_CONSUMER_COUNT; c++) if (want[c]) { any = true; break; }
-        if (!any) continue;     // drain DMA, drop frame; cheap
+        if (!any && !s_tap.on) continue;     // drain DMA, drop frame; cheap
 
-        patch_mic_frame_t *f = acquire_slot();
-        if (!f) {
-            // Pool exhausted — both consumers are stalled. Treat as a drop
-            // for whichever consumers wanted this frame.
-            xSemaphoreTake(s_state_lock, portMAX_DELAY);
-            for (int c = 0; c < PMPS_CONSUMER_COUNT; c++) {
-                if (want[c]) pmps_record_publish(&s_state, (pmps_consumer_t)c, false);
-            }
-            xSemaphoreGive(s_state_lock);
-            continue;
-        }
-        // Deinterleave: keep channel 0 (the XMOS primary processed mic) from
-        // each stereo pair. The mic data is 24-bit left-justified in the 32-bit
-        // slot, so >>16 brings it into the int16 range without clipping (>>14
-        // left ~18 bits and railed loud speech at INT16_MAX, which clipped the
-        // signal and gave microWakeWord garbage spectrograms -> probability 0).
-        for (size_t i = 0; i < samples; i++) {
-            f->pcm[i] = (int16_t)(i32buf[i * I2S_CH] >> 16);
-        }
-        f->samples = samples;
-
-        // Set refcount to the number of consumers we'll hand this to BEFORE
-        // posting, so the first consumer can't free it while the second is
-        // mid-post.
-        int n_targets = 0;
-        for (int c = 0; c < PMPS_CONSUMER_COUNT; c++) if (want[c]) n_targets++;
-        f->refcount = n_targets;
-
+        // Each consumer gets its own packing: one channel of each stereo pair
+        // (XMOS channel 0 runs the full pipeline to AGC, channel 1 stops after
+        // noise suppression) and a shift from the 24-bit-left-justified 32-bit
+        // slot down to int16. >>16 is unity; one less is +6 dB and saturates
+        // rather than wraps (an unsaturated >>14 once railed loud speech and
+        // gave microWakeWord garbage spectrograms), and the tap counts what
+        // clipped.
         for (int c = 0; c < PMPS_CONSUMER_COUNT; c++) {
+            bool tapped = s_tap.on && s_tap.consumer == (pmps_consumer_t)c;
+            if (!want[c] && !tapped) continue;
+            static int16_t pcm[PATCH_MIC_PUMP_FRAME_SAMPLES];
+            const int ch = s_channel[c], shift = s_shift[c];
+            uint32_t clipped = 0;
+            for (size_t i = 0; i < samples; i++) {
+                int32_t v = i32buf[i * I2S_CH + ch] >> shift;
+                if (v > INT16_MAX) { v = INT16_MAX; clipped++; }
+                else if (v < INT16_MIN) { v = INT16_MIN; clipped++; }
+                pcm[i] = (int16_t)v;
+            }
+            if (tapped) tap_feed(pcm, samples, clipped);
             if (!want[c]) continue;
+
+            patch_mic_frame_t *f = acquire_slot();
+            if (!f) {
+                // Pool exhausted: the consumers are stalled. A drop for this one.
+                xSemaphoreTake(s_state_lock, portMAX_DELAY);
+                pmps_record_publish(&s_state, (pmps_consumer_t)c, false);
+                xSemaphoreGive(s_state_lock);
+                continue;
+            }
+            memcpy(f->pcm, pcm, samples * sizeof(int16_t));
+            f->samples = samples;
+            f->refcount = 1;
             QueueHandle_t q = s_consumer_q[c];
-            bool sent = false;
-            if (q) sent = (xQueueSend(q, &f, 0) == pdTRUE);
+            bool sent = q && xQueueSend(q, &f, 0) == pdTRUE;
             xSemaphoreTake(s_state_lock, portMAX_DELAY);
             pmps_record_publish(&s_state, (pmps_consumer_t)c, sent);
             xSemaphoreGive(s_state_lock);
             if (!sent) {
-                // Consumer queue full — undo this consumer's hold on the slot.
-                xSemaphoreTake(s_state_lock, portMAX_DELAY);
-                f->refcount--;
-                xSemaphoreGive(s_state_lock);
                 // One line per 50 drops: a stall (a TLS handshake starving the
                 // wake word) otherwise logs every 20 ms and adds to the stall.
                 static uint32_t drops[PMPS_CONSUMER_COUNT];
@@ -219,15 +294,9 @@ static void pump_task(void *arg) {
                     ESP_LOGW(TAG, "consumer %d queue full; %u frames dropped so far",
                              c, (unsigned)drops[c]);
                 }
-            }
-        }
-        // If every send failed, refcount is now zero — return slot.
-        xSemaphoreTake(s_state_lock, portMAX_DELAY);
-        bool free_now = (f->refcount <= 0);
-        xSemaphoreGive(s_state_lock);
-        if (free_now) {
-            if (xQueueSend(s_freelist, &f, 0) != pdTRUE) {
-                ESP_LOGE(TAG, "freelist enqueue failed (post-fanout)");
+                if (xQueueSend(s_freelist, &f, 0) != pdTRUE) {
+                    ESP_LOGE(TAG, "freelist enqueue failed (undelivered frame)");
+                }
             }
         }
     }

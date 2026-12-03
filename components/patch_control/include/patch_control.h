@@ -42,6 +42,11 @@ bool patch_control_send_mute_changed(bool muted);
 
 bool patch_control_send_timer_stopped(const char *timer_id);
 
+// Answer a diag frame (spec/16 § Diagnostics). `audio_b64` may be NULL; `more`
+// is true while further chunks for the same id follow.
+bool patch_control_send_diag_result(const char *id, bool ok, const char *output,
+                                    const char *audio_b64, bool more);
+
 bool patch_control_is_linked(void);
 
 #ifdef __cplusplus

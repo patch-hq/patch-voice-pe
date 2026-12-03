@@ -92,7 +92,12 @@ static const int LOG_SCALE_SCALE_SHIFT = 6;
 //   probability_cutoff: 0.97, sliding_window_size: 5, tensor_arena_size: 22860.
 // probability_cutoff is quantised 0.0-1.0 -> 0-255 (the streaming model emits a
 // uint8 probability), matching ESPHome's WakeWordModel.
-static const uint8_t PROBABILITY_CUTOFF_Q8 = (uint8_t) (0.97f * 255.0f + 0.5f);  // 247
+static const uint8_t PROBABILITY_CUTOFF_DEFAULT_Q8 = (uint8_t) (0.97f * 255.0f + 0.5f);  // 247
+// Diagnostics may move the cutoff for the mic study (not persisted).
+static volatile uint8_t s_cutoff_q8 = PROBABILITY_CUTOFF_DEFAULT_Q8;
+// Since the last stats reset: detections and the highest single-window probability.
+static volatile uint32_t s_detections = 0;
+static volatile uint8_t s_peak_since_reset = 0;
 static const size_t SLIDING_WINDOW_SIZE = 5;
 // Headroom over the observed arena_used (~15.5 KiB at runtime; manifest claims
 // 22860). 28 KiB clears the real need with margin while staying small enough to
@@ -210,7 +215,7 @@ class StreamingWakeWord {
     }
     recent_probabilities_.assign(SLIDING_WINDOW_SIZE, 0);
     ESP_LOGI(TAG, "microWakeWord ready: 'Hey Patch' stride=%u cutoff=%u/255 window=%u arena_used=%u in_scale=%.6f in_zp=%d",
-             stride_, PROBABILITY_CUTOFF_Q8, (unsigned) SLIDING_WINDOW_SIZE,
+             stride_, (unsigned) s_cutoff_q8, (unsigned) SLIDING_WINDOW_SIZE,
              (unsigned) interpreter_->arena_used_bytes(),
              input_scale_, input_zero_point_);
     reset_probabilities();
@@ -241,8 +246,9 @@ class StreamingWakeWord {
       recent_probabilities_[last_n_index_] = output->data.uint8[0];
       ++inference_count_;
       if (output->data.uint8[0] > peak_prob_) peak_prob_ = output->data.uint8[0];
+      if (output->data.uint8[0] > s_peak_since_reset) s_peak_since_reset = output->data.uint8[0];
     }
-    if (recent_probabilities_[last_n_index_] < PROBABILITY_CUTOFF_Q8) {
+    if (recent_probabilities_[last_n_index_] < s_cutoff_q8) {
       ignore_windows_ = std::min(ignore_windows_ + 1, 0);
     }
   }
@@ -252,7 +258,7 @@ class StreamingWakeWord {
     if (ignore_windows_ < 0) return false;
     uint32_t sum = 0;
     for (uint8_t p : recent_probabilities_) sum += p;
-    bool det = sum > (uint32_t) PROBABILITY_CUTOFF_Q8 * SLIDING_WINDOW_SIZE;
+    bool det = sum > (uint32_t) s_cutoff_q8 * SLIDING_WINDOW_SIZE;
     if (det) reset_probabilities();
     return det;
   }
@@ -425,6 +431,7 @@ void wakeword_task(void *arg) {
         s_model.infer(feats);
         if (s_model.detected()) {
           ESP_LOGI(TAG, "wake word detected! ('Hey Patch')");
+          s_detections = s_detections + 1;
           if (!s_paused && s_handler) s_handler(s_user);
         }
       }
@@ -440,7 +447,7 @@ void wakeword_task(void *arg) {
       uint8_t peak = 0;
       s_model.drain_diag(&cnt, &peak);
       ESP_LOGI(TAG, "ww diag: inferences=%lu peak_prob=%u/255 (cutoff=%u) mic_peak=%d feat_peak=%u",
-               (unsigned long) cnt, peak, PROBABILITY_CUTOFF_Q8, (int) s_mic_peak,
+               (unsigned long) cnt, peak, (unsigned) s_cutoff_q8, (int) s_mic_peak,
                (unsigned) s_feat_peak);
       s_mic_peak = 0;
       s_feat_peak = 0;
@@ -463,3 +470,14 @@ extern "C" void patch_wakeword_init(patch_wakeword_handler_t handler, void *user
 
 extern "C" void patch_wakeword_pause(void) { s_paused = true; }
 extern "C" void patch_wakeword_resume(void) { s_paused = false; }
+
+extern "C" void patch_wakeword_set_cutoff(uint8_t q8) { s_cutoff_q8 = q8; }
+extern "C" uint8_t patch_wakeword_get_cutoff(void) { return s_cutoff_q8; }
+extern "C" void patch_wakeword_stats(uint32_t *detections, uint8_t *peak, bool reset) {
+  *detections = s_detections;
+  *peak = s_peak_since_reset;
+  if (reset) {
+    s_detections = 0;
+    s_peak_since_reset = 0;
+  }
+}

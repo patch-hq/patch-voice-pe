@@ -190,6 +190,13 @@ bool patch_codec_set_out_gain(int hp_db, int lo_db) {
     return e == ESP_OK;
 }
 
+static int s_xmos_stage[2] = {-1, -1};  // last set; -1 before the first
+
+void patch_codec_get_xmos_pipeline(int *ch0_stage, int *ch1_stage) {
+    *ch0_stage = s_xmos_stage[0];
+    *ch1_stage = s_xmos_stage[1];
+}
+
 bool patch_codec_set_xmos_pipeline(int ch0_stage, int ch1_stage) {
     if (!s_bus) return false;
     i2c_device_config_t xcfg = {
@@ -218,12 +225,14 @@ bool patch_codec_set_xmos_pipeline(int ch0_stage, int ch1_stage) {
     ESP_LOGI(TAG, "XMOS pipeline set: ch0=%d(%s) ch1=%d(%s)",
              ch0_stage, esp_err_to_name(e0), ch1_stage, esp_err_to_name(e1));
     i2c_master_bus_rm_device(xdev);
+    if (e0 == ESP_OK) s_xmos_stage[0] = ch0_stage;
+    if (e1 == ESP_OK) s_xmos_stage[1] = ch1_stage;
     return e0 == ESP_OK && e1 == ESP_OK;
 }
 
 // Configure the XMOS DSP like ESPHome's voice_kit (ch0=AGC, ch1=NS) at boot.
 static void patch_codec_config_xmos(void) {
-    patch_codec_set_xmos_pipeline(4 /*AGC*/, 3 /*NS*/);
+    patch_codec_set_xmos_pipeline(PATCH_XMOS_CH0_STAGE, PATCH_XMOS_CH1_STAGE);
 }
 
 bool patch_codec_init(void) {

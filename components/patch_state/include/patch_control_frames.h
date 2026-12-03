@@ -37,6 +37,8 @@ extern "C" {
 // it and pcf_decode rejected the frame with PCF_ERR_PARSE, blocking the audio
 // session from ever opening after a wake. 1024 matches main.c's s_voice_token.
 #define PCF_VOICE_TOKEN_MAX 1024
+#define PCF_DIAG_ID_MAX 40
+#define PCF_DIAG_COMMAND_MAX 256
 
 typedef enum {
     PCF_OK = 0,
@@ -54,6 +56,7 @@ typedef enum {
     PCF_FRAME_LED,
     PCF_FRAME_ERROR,
     PCF_FRAME_TIMERS,
+    PCF_FRAME_DIAG,
 } pcf_frame_kind_t;
 
 typedef enum {
@@ -109,6 +112,10 @@ typedef struct {
     int64_t server_now_ms;
     int timer_count;
     pcf_timer_t timers[PCF_TIMERS_MAX];
+    // diag: a diagnostic command from the account owner, run like a console
+    // line; the answer goes back as diag_result with the same id.
+    char diag_id[PCF_DIAG_ID_MAX];
+    char diag_command[PCF_DIAG_COMMAND_MAX];
 } pcf_inbound_t;
 
 // ---- Encoders (device → host) ----
@@ -136,6 +143,13 @@ pcf_status_t pcf_encode_mute_changed(char *out, size_t out_cap, size_t *written,
                                      bool muted);
 
 // Encode { type:"timer_stopped", timerId }
+// diag_result: the answer to a diag frame. `output` is the command's text.
+// `audio_b64` (nullable) carries one base64 chunk of captured PCM16 16 kHz
+// mono; `more` is true while further chunks for the same id follow.
+pcf_status_t pcf_encode_diag_result(char *out, size_t out_cap, size_t *written,
+                                    const char *id, bool ok, const char *output,
+                                    const char *audio_b64, bool more);
+
 pcf_status_t pcf_encode_timer_stopped(char *out, size_t out_cap, size_t *written,
                                       const char *timer_id);
 

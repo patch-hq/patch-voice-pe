@@ -53,6 +53,10 @@
 #include "patch_control.h"
 #include "patch_provision.h"
 #include "patch_ota.h"
+#include "patch_mic_pump.h"
+#include "esp_heap_caps.h"
+#include "mbedtls/base64.h"
+#include <stdarg.h>
 
 static const char *TAG = "patch-main";
 #define FW_VERSION (esp_app_get_description()->version)
@@ -67,6 +71,7 @@ static char s_voice_token[1024] = {0};
 
 // Forward decls.
 static void on_control_inbound(const pcf_inbound_t *frame, void *user);
+static void diag_from_patch(const pcf_inbound_t *f);
 static void on_control_link_up(void *user);
 static void on_control_link_down(void *user);
 static bool get_muted_cb(void *user);
@@ -430,6 +435,9 @@ static void on_control_inbound(const pcf_inbound_t *f, void *user) {
         case PCF_FRAME_ERROR:
             ESP_LOGE(TAG, "control: error from daemon: %s", f->error_message);
             break;
+        case PCF_FRAME_DIAG:
+            diag_from_patch(f);
+            break;
         case PCF_FRAME_UNKNOWN:
             break;
     }
@@ -565,8 +573,12 @@ static void barge_in(const char *why) {
 
 // ---------- wake word -------------------------------------------------------
 
+static volatile bool s_wake_count_only = false;  // diag "wakemode count"
+
 static void on_wake_word(void *u) {
     (void)u;
+    // Counting wakes for a mic study: the detection is counted, nothing opens.
+    if (s_wake_count_only) return;
     if (timers_stop_alarm()) return;  // "Hey Jarvis" is how an alarm is stopped by voice
     if (patch_button_is_muted() || !patch_control_is_linked()) return;
     if (patch_audio_session_active()) {
@@ -698,6 +710,165 @@ static bool copy_fits(char *dst, size_t cap, const char *src) {
     return true;
 }
 
+// ---------- diagnostics -----------------------------------------------------
+// A diagnostic command comes from the USB console or from Patch (a `diag`
+// frame on the control socket, spec/16 § Diagnostics). One runs at a time. Its
+// words go to the log as they always did and, for a diag frame, into the
+// answer sent back.
+static SemaphoreHandle_t s_diag_lock;
+static char *s_diag_out;          // the answer being written, or NULL (console)
+static size_t s_diag_len, s_diag_cap;
+static int16_t *s_diag_audio;     // a capture to send with the answer
+static size_t s_diag_audio_len;   // samples
+
+static void diag_append(const char *text) {
+    if (!s_diag_out) return;
+    size_t n = strlen(text);
+    if (s_diag_len + n + 1 > s_diag_cap) n = s_diag_cap - s_diag_len - 1;
+    memcpy(s_diag_out + s_diag_len, text, n);
+    s_diag_len += n;
+    s_diag_out[s_diag_len] = '\0';
+}
+
+__attribute__((format(printf, 1, 2)))
+static void dout(const char *fmt, ...) {
+    char line[320];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    ESP_LOGW(TAG, "diag: %s", line);
+    diag_append(line);
+    diag_append("\n");
+}
+
+// The last few KB of the log, kept so `logs` can be read over the network.
+#define LOG_RING_BYTES (16 * 1024)
+static char *s_log_ring;
+static size_t s_log_head;    // next write position
+static bool s_log_wrapped;
+static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
+static vprintf_like_t s_log_next;
+
+static int log_tee(const char *fmt, va_list ap) {
+    if (s_log_ring) {
+        char line[256];
+        va_list copy;
+        va_copy(copy, ap);
+        int n = vsnprintf(line, sizeof line, fmt, copy);
+        va_end(copy);
+        if (n > (int)sizeof line - 1) n = sizeof line - 1;
+        portENTER_CRITICAL(&s_log_mux);
+        for (int i = 0; i < n; i++) {
+            s_log_ring[s_log_head++] = line[i];
+            if (s_log_head == LOG_RING_BYTES) { s_log_head = 0; s_log_wrapped = true; }
+        }
+        portEXIT_CRITICAL(&s_log_mux);
+    }
+    return s_log_next(fmt, ap);
+}
+
+static void log_ring_init(void) {
+    s_log_ring = heap_caps_malloc(LOG_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_log_ring) {
+        ESP_LOGE(TAG, "no PSRAM for the log ring; `logs` will be empty");
+        return;
+    }
+    s_log_next = esp_log_set_vprintf(log_tee);
+}
+
+// The last `bytes` of the log, oldest first, without ANSI colour codes.
+static void diag_logs(size_t bytes) {
+    if (!s_log_ring || !s_diag_out) return;
+    if (bytes > s_diag_cap - s_diag_len - 1) bytes = s_diag_cap - s_diag_len - 1;
+    char *tmp = heap_caps_malloc(bytes + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) return;
+    portENTER_CRITICAL(&s_log_mux);
+    size_t avail = s_log_wrapped ? LOG_RING_BYTES : s_log_head;
+    if (bytes > avail) bytes = avail;
+    size_t start = (s_log_head + LOG_RING_BYTES - bytes) % LOG_RING_BYTES;
+    for (size_t i = 0; i < bytes; i++) tmp[i] = s_log_ring[(start + i) % LOG_RING_BYTES];
+    portEXIT_CRITICAL(&s_log_mux);
+    size_t o = 0;
+    for (size_t i = 0; i < bytes; i++) {
+        if (tmp[i] == 0x1b) {  // skip "ESC[...m"
+            while (i < bytes && tmp[i] != 'm') i++;
+            continue;
+        }
+        tmp[o++] = tmp[i];
+    }
+    tmp[o] = '\0';
+    diag_append(tmp);
+    free(tmp);
+}
+
+static esp_timer_handle_t s_wake_mode_timer;
+#define WAKE_COUNT_ONLY_MAX_US ((uint64_t)30 * 60 * 1000 * 1000)
+
+static void wake_mode_expire(void *arg) {
+    (void)arg;
+    s_wake_count_only = false;
+    ESP_LOGW(TAG, "wakemode: back to opening sessions (30 min limit)");
+}
+
+static int consumer_of(const char *word, pmps_consumer_t *out) {
+    if (strcmp(word, "wake") == 0) { *out = PMPS_CONSUMER_WAKEWORD; return 1; }
+    if (strcmp(word, "uplink") == 0) { *out = PMPS_CONSUMER_AUDIO; return 1; }
+    return 0;
+}
+
+static double dbfs(double v) { return v <= 0 ? -120.0 : 20.0 * log10(v / 32768.0); }
+
+static void diag_info(void) {
+    int x0 = -1, x1 = -1;
+    patch_codec_get_xmos_pipeline(&x0, &x1);
+    dout("fw=%s muted=%d volume=%d linked=%d session=%d", FW_VERSION, (int)patch_button_is_muted(),
+         s_volume, (int)patch_control_is_linked(), (int)patch_audio_session_active());
+    dout("xmos ch0=%d ch1=%d (0 none, 1 AEC, 2 IC, 3 NS, 4 AGC)", x0, x1);
+    dout("wake: channel=%d shift=%d cutoff=%u mode=%s",
+         patch_mic_pump_get_channel(PMPS_CONSUMER_WAKEWORD),
+         patch_mic_pump_get_shift(PMPS_CONSUMER_WAKEWORD),
+         (unsigned)patch_wakeword_get_cutoff(), s_wake_count_only ? "count" : "session");
+    dout("uplink: channel=%d shift=%d duck=%d",
+         patch_mic_pump_get_channel(PMPS_CONSUMER_AUDIO),
+         patch_mic_pump_get_shift(PMPS_CONSUMER_AUDIO), patch_audio_get_duck());
+}
+
+// Measure (and, with `capture`, keep) `ms` of the mic as `who` takes it.
+static void diag_measure(int ms, pmps_consumer_t who, bool capture) {
+    if (ms < 100) ms = 100;
+    int max_ms = capture ? 15000 : 60000;
+    if (ms > max_ms) ms = max_ms;
+    int16_t *cap = NULL;
+    size_t cap_max = 0;
+    if (capture) {
+        cap_max = (size_t)ms * 16;
+        cap = heap_caps_malloc(cap_max * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!cap) {
+            dout("capture: no memory for %d ms", ms);
+            return;
+        }
+    }
+    uint32_t w0;
+    uint8_t p0;
+    patch_wakeword_stats(&w0, &p0, true);
+    patch_mic_pump_tap_begin(who, cap, cap_max);
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    patch_mic_tap_t t;
+    patch_mic_pump_tap_end(&t);
+    uint32_t wakes;
+    uint8_t wpeak;
+    patch_wakeword_stats(&wakes, &wpeak, false);
+    double rms = t.samples ? sqrt((double)t.sumsq / (double)t.samples) : 0;
+    dout("level %s: rms=%.1f dBFS peak=%.1f dBFS clipped=%lu samples=%lu wakes=%lu wake_peak=%u/255",
+         who == PMPS_CONSUMER_WAKEWORD ? "wake" : "uplink", dbfs(rms), dbfs((double)t.peak),
+         (unsigned long)t.clipped, (unsigned long)t.samples, (unsigned long)wakes, (unsigned)wpeak);
+    if (capture) {
+        s_diag_audio = cap;
+        s_diag_audio_len = t.cap_len;
+    }
+}
+
 static void setup_status(void) {
     patch_provision_state_t p;
     bool ready = patch_provision_load(&p);
@@ -708,10 +879,13 @@ static void setup_status(void) {
         snprintf(ip, sizeof ip, IPSTR, IP2STR(&info.ip));
     }
     time_t now_t = time(NULL);
-    printf("SETUP {\"time\":%lld,\"version\":\"%s\",\"deviceId\":\"%s\",\"server\":\"%s\",\"wifi\":%s,"
+    char line[512];
+    snprintf(line, sizeof line, "SETUP {\"time\":%lld,\"version\":\"%s\",\"deviceId\":\"%s\",\"server\":\"%s\",\"wifi\":%s,"
            "\"ready\":%s,\"ip\":\"%s\",\"updateUrl\":\"%s\"}\n",
            (long long)now_t, FW_VERSION, p.device_id, p.server_url, patch_provision_wifi_configured() ? "true" : "false",
            ready ? "true" : "false", ip, p.update_url);
+    printf("%s", line);
+    diag_append(line);
 }
 
 // Returns true if the line was a setup command.
@@ -756,51 +930,52 @@ static bool handle_setup_line(const char *line) {
     return true;
 }
 
-static void handle_diag_line(const char *line) {
-    if (handle_setup_line(line)) return;
+// Runs one diagnostic line. False for a line it does not know.
+static bool handle_diag_line(const char *line) {
+    if (handle_setup_line(line)) return true;
     if (strcmp(line, "mute on") == 0) {
-        ESP_LOGW(TAG, "diag: mute on");
+        dout("mute on");
         patch_button_force_mute_line(true);
     } else if (strcmp(line, "mute off") == 0) {
-        ESP_LOGW(TAG, "diag: mute off");
+        dout("mute off");
         patch_button_force_mute_line(false);
     } else if (strcmp(line, "mute read") == 0) {
-        ESP_LOGW(TAG, "diag: mute gpio level=%d is_muted=%d",
+        dout("mute gpio level=%d is_muted=%d",
                  patch_button_read_mute_gpio(), (int)patch_button_is_muted());
     } else if (strcmp(line, "wake") == 0) {
         // Fake a wake-word hit: sends wake_detected on the control WS so the
         // host opens a voice session (same path the real wakeword uses). Lets
         // us drive end-to-end host TTS without speaking aloud.
-        ESP_LOGW(TAG, "diag: forcing wake_detected");
+        dout("forcing wake_detected");
         bool ok = patch_control_send_wake_detected();
-        ESP_LOGW(TAG, "diag: wake_detected sent=%d", (int)ok);
+        dout("wake_detected sent=%d", (int)ok);
     } else if (strcmp(line, "button down") == 0) {
-        ESP_LOGW(TAG, "diag: button down");
+        dout("button down");
         patch_button_force_press(1);
     } else if (strcmp(line, "button up") == 0) {
-        ESP_LOGW(TAG, "diag: button up");
+        dout("button up");
         patch_button_force_press(0);
     } else if (strcmp(line, "button release") == 0) {
-        ESP_LOGW(TAG, "diag: button release-override");
+        dout("button release-override");
         patch_button_force_press(-1);
     } else if (strcmp(line, "button read") == 0) {
-        ESP_LOGW(TAG, "diag: button gpio level=%d (0==pressed)",
+        dout("button gpio level=%d (0==pressed)",
                  patch_button_read_button_gpio());
     } else if (strcmp(line, "button trace") == 0) {
         // Sample the raw action-button GPIO0 line for ~8s so an operator can
         // press the physical button and confirm the level actually drops on the
         // flashed unit (real-press readability check; no override involved).
-        ESP_LOGW(TAG, "diag: button trace start (press the physical button now)");
+        dout("button trace start (press the physical button now)");
         int last = -1;
         for (int i = 0; i < 800; ++i) {
             int lvl = patch_button_read_button_gpio();
             if (lvl != last) {
-                ESP_LOGW(TAG, "diag: button gpio -> %d at %d ms", lvl, i * 10);
+                dout("button gpio -> %d at %d ms", lvl, i * 10);
                 last = lvl;
             }
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-        ESP_LOGW(TAG, "diag: button trace end");
+        dout("button trace end");
     } else if (strncmp(line, "tone", 4) == 0 && line[4] != 'c') {  // not "tonecap"
         // Local tone self-test (no daemon/session) for host-mic IMD measurement.
         //   "tone"               -> two-tone 300+3300 @ amp 6000
@@ -808,19 +983,19 @@ static void handle_diag_line(const char *line) {
         //   "tone <amp> <fa> <fb>" -> custom (fb=0 => single tone)
         int amp = 6000, fa = 300, fb = 3300;
         sscanf(line + 4, "%d %d %d", &amp, &fa, &fb);
-        ESP_LOGW(TAG, "diag: tone amp=%d fa=%d fb=%d", amp, fa, fb);
+        dout("tone amp=%d fa=%d fb=%d", amp, fa, fb);
         patch_audio_play_test_tone(fa, fb, amp, 3000);
     } else if (strncmp(line, "speech", 6) == 0 && line[6] != 'f') {
         // Local real-speech self-test. "speech" = native level; "speech <pct>"
         // scales amplitude (e.g. 200 = 2x, louder for a host-mic capture).
         int pct = 100;
         sscanf(line + 6, "%d", &pct);
-        ESP_LOGW(TAG, "diag: speech (direct path, scale=%d%%)", pct);
+        dout("speech (direct path, scale=%d%%)", pct);
         patch_audio_play_embedded_speech_scaled(pct);
     } else if (strncmp(line, "ptm", 3) == 0) {
         int v = 8;
         sscanf(line + 3, "%i", &v);   // %i parses 0x.. too
-        ESP_LOGW(TAG, "diag: DAC PTM = 0x%02x", v);
+        dout("DAC PTM = 0x%02x", v);
         patch_codec_set_dac_ptm((uint8_t)v);
     } else if (strncmp(line, "outgain ", 8) == 0) {
         int hp = -2, lo = 0;
@@ -833,18 +1008,18 @@ static void handle_diag_line(const char *line) {
     } else if (strncmp(line, "dacvol", 6) == 0) {
         int hs = PATCH_TTS_DAC_VOL_HALF_STEPS;  // default boot level
         sscanf(line + 6, "%d", &hs);
-        ESP_LOGW(TAG, "diag: DAC vol = %d half-steps (%.1f dB)", hs, hs * 0.5);
+        dout("DAC vol = %d half-steps (%.1f dB)", hs, hs * 0.5);
         patch_codec_set_dac_vol(hs);
     } else if (strncmp(line, "amp", 3) == 0) {
         int on = 0;
         sscanf(line + 3, "%d", &on);
-        ESP_LOGW(TAG, "diag: speaker amp -> %s", on ? "ON" : "OFF");
+        dout("speaker amp -> %s", on ? "ON" : "OFF");
         patch_codec_amp_enable(on != 0);
     } else if (strncmp(line, "tonecap", 7) == 0) {
         // Close-field two-tone capture for objective IMD measurement.
         int f1 = 300, f2 = 3300;
         sscanf(line + 7, "%d %d", &f1, &f2);
-        ESP_LOGW(TAG, "diag: tonecap %d+%d", f1, f2);
+        dout("tonecap %d+%d", f1, f2);
         patch_audio_miccap_tone_f1 = f1;
         patch_audio_miccap_tone_f2 = f2;
         patch_audio_miccap(100);
@@ -853,11 +1028,11 @@ static void handle_diag_line(const char *line) {
     } else if (strncmp(line, "miccap", 6) == 0) {
         int pct = 200;
         sscanf(line + 6, "%d", &pct);
-        ESP_LOGW(TAG, "diag: miccap scale=%d%%", pct);
+        dout("miccap scale=%d%%", pct);
         patch_audio_miccap(pct);
     } else if (strcmp(line, "speechfeed") == 0) {
         // Same clip via the feeder/stream-buffer path (daemon-TTS path) for A/B.
-        ESP_LOGW(TAG, "diag: speechfeed (embedded, FEEDER path)");
+        dout("speechfeed (embedded, FEEDER path)");
         patch_audio_play_embedded_speech_via_feeder();
     } else if (strncmp(line, "xmos", 4) == 0) {
         // Live A/B of XMOS mic-pipeline stages (0=NONE 1=AEC 2=IC 3=NS 4=AGC).
@@ -865,23 +1040,87 @@ static void handle_diag_line(const char *line) {
         // playback IMD (set both to 0=NONE and re-measure the two-tone).
         int a = 0, b = 0;
         sscanf(line + 4, "%d %d", &a, &b);
-        ESP_LOGW(TAG, "diag: xmos pipeline ch0=%d ch1=%d -> %d", a, b,
+        dout("xmos pipeline ch0=%d ch1=%d -> %d", a, b,
                  (int)patch_codec_set_xmos_pipeline(a, b));
     } else if (strncmp(line, "duck", 4) == 0) {
         // "duck N": turn the mic down N-fold while the device speaks (1 = off).
         int n = patch_audio_get_duck();
         sscanf(line + 4, "%d", &n);
         patch_audio_set_duck(n);
-        ESP_LOGW(TAG, "diag: duck divisor %d", patch_audio_get_duck());
+        dout("duck divisor %d", patch_audio_get_duck());
     } else if (strncmp(line, "ttsup", 5) == 0) {
         // "ttsup off": drop the mic entirely while reply audio arrives (old behaviour).
         bool skip = strstr(line + 5, "off") != NULL;
         patch_audio_set_skip_uplink_during_tts(skip);
-        ESP_LOGW(TAG, "diag: mic during replies %s", skip ? "dropped" : "sent");
+        dout("mic during replies %s", skip ? "dropped" : "sent");
+    } else if (strcmp(line, "info") == 0) {
+        diag_info();
+    } else if (strncmp(line, "logs", 4) == 0) {
+        int bytes = 6000;
+        sscanf(line + 4, "%d", &bytes);
+        diag_logs(bytes > 0 ? (size_t)bytes : 6000);
+    } else if (strncmp(line, "miclevel", 8) == 0 || strncmp(line, "capture", 7) == 0) {
+        // "miclevel [ms] [wake|uplink]" / "capture [ms] [wake|uplink]"
+        bool capture = line[0] == 'c';
+        int ms = 3000;
+        char who_s[16] = "uplink";
+        sscanf(line + (capture ? 7 : 8), "%d %15s", &ms, who_s);
+        pmps_consumer_t who;
+        if (!consumer_of(who_s, &who)) {
+            dout("say wake or uplink, not '%s'", who_s);
+            return false;
+        }
+        diag_measure(ms, who, capture);
+    } else if (strncmp(line, "wakes", 5) == 0) {
+        uint32_t n;
+        uint8_t peak;
+        bool reset = strstr(line + 5, "reset") != NULL;
+        patch_wakeword_stats(&n, &peak, reset);
+        dout("wakes=%lu peak=%u/255 cutoff=%u%s", (unsigned long)n, (unsigned)peak,
+             (unsigned)patch_wakeword_get_cutoff(), reset ? " (reset)" : "");
+    } else if (strncmp(line, "wakemode ", 9) == 0) {
+        // "wakemode count": wakes are counted and open nothing, for 30 min at most.
+        bool count = strcmp(line + 9, "count") == 0;
+        if (!count && strcmp(line + 9, "session") != 0) {
+            dout("wakemode count|session");
+            return false;
+        }
+        s_wake_count_only = count;
+        if (!s_wake_mode_timer) {
+            const esp_timer_create_args_t a = { .callback = wake_mode_expire, .name = "wake-mode" };
+            esp_timer_create(&a, &s_wake_mode_timer);
+        }
+        esp_timer_stop(s_wake_mode_timer);
+        if (count) esp_timer_start_once(s_wake_mode_timer, WAKE_COUNT_ONLY_MAX_US);
+        dout("wakemode %s", count ? "count (30 min at most)" : "session");
+    } else if (strncmp(line, "wakecutoff ", 11) == 0) {
+        int q = atoi(line + 11);
+        if (q < 1 || q > 255) {
+            dout("wakecutoff 1..255");
+            return false;
+        }
+        patch_wakeword_set_cutoff((uint8_t)q);
+        dout("wake cutoff %d/255", q);
+    } else if (strncmp(line, "micch ", 6) == 0 || strncmp(line, "micshift ", 9) == 0) {
+        // "micch wake|uplink 0|1", "micshift wake|uplink 12..20"
+        bool ch = line[3] == 'c';
+        char who_s[16] = "";
+        int v = -1;
+        sscanf(line + (ch ? 6 : 9), "%15s %d", who_s, &v);
+        pmps_consumer_t who;
+        bool ok = consumer_of(who_s, &who) &&
+                  (ch ? patch_mic_pump_set_channel(who, v) : patch_mic_pump_set_shift(who, v));
+        if (!ok) {
+            dout(ch ? "micch wake|uplink 0|1" : "micshift wake|uplink 12..20");
+            return false;
+        }
+        dout("%s %s %d", ch ? "micch" : "micshift", who_s, v);
     } else if (line[0] != '\0') {
-        ESP_LOGW(TAG, "diag: unknown command '%s' "
-                      "(try: mute on|off|read, button down|up|release, tone, xmos, duck N, ttsup on|off)", line);
+        dout("unknown command '%s' (try: info, logs, miclevel, capture, wakes, wakemode, "
+             "wakecutoff, micch, micshift, xmos, mute read, wake, update-check)", line);
+        return false;
     }
+    return true;
 }
 
 static void diag_console_task(void *arg) {
@@ -911,7 +1150,9 @@ static void diag_console_task(void *arg) {
         if (c == '\r' || c == '\n') {
             if (len > 0) {
                 buf[len] = '\0';
+                xSemaphoreTake(s_diag_lock, portMAX_DELAY);
                 handle_diag_line(buf);
+                xSemaphoreGive(s_diag_lock);
                 len = 0;
             }
         } else if (len < sizeof(buf) - 1) {
@@ -922,8 +1163,87 @@ static void diag_console_task(void *arg) {
     }
 }
 
+// Commands that change what the device is set up with stay on the USB cable.
+static bool remote_allowed(const char *line) {
+    return strncmp(line, "set ", 4) != 0 && strcmp(line, "apply") != 0 &&
+           strcmp(line, "forget") != 0;
+}
+
+typedef struct {
+    char id[PCF_DIAG_ID_MAX];
+    char command[PCF_DIAG_COMMAND_MAX];
+} diag_req_t;
+static QueueHandle_t s_diag_q;
+
+#define DIAG_OUT_BYTES 8192
+#define DIAG_AUDIO_CHUNK_SAMPLES 1536  // 3 KB of PCM, 4 KB of base64 per frame
+
+static void diag_remote_task(void *arg) {
+    (void)arg;
+    static diag_req_t req;
+    for (;;) {
+        if (xQueueReceive(s_diag_q, &req, portMAX_DELAY) != pdTRUE) continue;
+        char *out = heap_caps_malloc(DIAG_OUT_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!out) {
+            patch_control_send_diag_result(req.id, false, "no memory for the answer", NULL, false);
+            continue;
+        }
+        out[0] = '\0';
+        bool ok;
+        xSemaphoreTake(s_diag_lock, portMAX_DELAY);
+        s_diag_out = out;
+        s_diag_len = 0;
+        s_diag_cap = DIAG_OUT_BYTES;
+        if (remote_allowed(req.command)) {
+            ok = handle_diag_line(req.command);
+        } else {
+            dout("'%s' is only taken over the USB cable", req.command);
+            ok = false;
+        }
+        int16_t *audio = s_diag_audio;
+        size_t audio_len = s_diag_audio_len;
+        s_diag_audio = NULL;
+        s_diag_audio_len = 0;
+        s_diag_out = NULL;
+        xSemaphoreGive(s_diag_lock);
+
+        bool sent = patch_control_send_diag_result(req.id, ok, out, NULL, audio != NULL);
+        free(out);
+        if (audio) {
+            static unsigned char b64[DIAG_AUDIO_CHUNK_SAMPLES * 2 * 4 / 3 + 8];
+            for (size_t off = 0; sent && off < audio_len; off += DIAG_AUDIO_CHUNK_SAMPLES) {
+                size_t n = audio_len - off;
+                if (n > DIAG_AUDIO_CHUNK_SAMPLES) n = DIAG_AUDIO_CHUNK_SAMPLES;
+                size_t olen = 0;
+                mbedtls_base64_encode(b64, sizeof b64, &olen, (const unsigned char *)(audio + off),
+                                      n * sizeof(int16_t));
+                b64[olen] = '\0';
+                sent = patch_control_send_diag_result(req.id, true, "", (const char *)b64,
+                                                      off + n < audio_len);
+            }
+            if (audio_len == 0 && sent)
+                sent = patch_control_send_diag_result(req.id, true, "", "", false);
+            free(audio);
+        }
+        if (!sent) ESP_LOGW(TAG, "diag %s: answer not sent (link down?)", req.id);
+    }
+}
+
+static void diag_from_patch(const pcf_inbound_t *f) {
+    diag_req_t req;
+    snprintf(req.id, sizeof req.id, "%s", f->diag_id);
+    snprintf(req.command, sizeof req.command, "%s", f->diag_command);
+    if (xQueueSend(s_diag_q, &req, 0) != pdTRUE) {
+        patch_control_send_diag_result(req.id, false, "busy: another diagnostic is running", NULL, false);
+    }
+}
+
 void app_main(void) {
     printf("patch voice-device boot, fw=%s\n", FW_VERSION);
+    log_ring_init();
+    s_diag_lock = xSemaphoreCreateMutex();
+    s_diag_q = xQueueCreate(2, sizeof(diag_req_t));
+    configASSERT(s_diag_lock && s_diag_q);
 
     esp_err_t r = nvs_flash_init();
     if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -958,6 +1278,7 @@ void app_main(void) {
     patch_dial_init(on_dial, NULL);
     patch_wakeword_init(on_wake_word, NULL);
     xTaskCreate(diag_console_task, "patch-diag", 6144, NULL, 4, NULL);
+    xTaskCreate(diag_remote_task, "patch-diag-net", 6144, NULL, 4, NULL);
 
     if (!provisioned || !patch_provision_wifi_configured()) {
         // Waiting to be set up over USB (the web setup page drives these
