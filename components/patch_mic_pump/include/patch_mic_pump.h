@@ -57,8 +57,13 @@ void patch_mic_pump_release(const patch_mic_frame_t *f);
 // The mic as it ships, per consumer: the XMOS channel kept (0 = full pipeline
 // to AGC, 1 = up to noise suppression) and the shift from the 24-bit word in
 // its 32-bit slot down to int16 (16 = unity; each step less is +6 dB).
-#define PATCH_MIC_WAKE_CHANNEL   0
-#define PATCH_MIC_WAKE_SHIFT     16
+// The wake word takes channel 1 at +12 dB: in the mic study (spec/16 §
+// Diagnostics, 3 Dec 2026) it woke on 77% of trials across 0.5-5 m and TV,
+// music and hoover noise against 64% for channel 0 at unity, with no false
+// wakes in 20 min of the room and 3 min of loud noise. The uplink stays on
+// channel 0 at unity: no setting transcribed better.
+#define PATCH_MIC_WAKE_CHANNEL   1
+#define PATCH_MIC_WAKE_SHIFT     14
 #define PATCH_MIC_UPLINK_CHANNEL 0
 #define PATCH_MIC_UPLINK_SHIFT   16
 
