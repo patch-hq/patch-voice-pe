@@ -82,6 +82,14 @@ typedef struct {
 void patch_mic_pump_tap_begin(pmps_consumer_t consumer, int16_t *cap, size_t cap_max);
 void patch_mic_pump_tap_end(patch_mic_tap_t *out);
 
+// Injection (spec/16 § Diagnostics): mix `pcm` (n samples, PCM16 16 kHz) into
+// the audio of the consumers in `consumer_mask` (bit per pmps_consumer_t),
+// scaled by `gain`, on top of the microphone, from the next frame on. The
+// buffer must stay valid until the clip is done or patch_mic_pump_inject_stop.
+void patch_mic_pump_inject_start(const int16_t *pcm, size_t n, float gain, uint32_t consumer_mask);
+bool patch_mic_pump_inject_active(void);
+void patch_mic_pump_inject_stop(void);
+
 // Diagnostic counters (snapshot).
 void patch_mic_pump_get_stats(pmps_t *out);
 

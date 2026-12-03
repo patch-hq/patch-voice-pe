@@ -14,6 +14,7 @@
 #include "patch_button.h"
 
 #include <string.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -76,6 +77,39 @@ bool patch_mic_pump_set_shift(pmps_consumer_t c, int shift) {
     return true;
 }
 int patch_mic_pump_get_shift(pmps_consumer_t c) { return s_shift[c]; }
+
+// Injection: a clip mixed into the packed audio of the chosen consumers, on top
+// of what the microphone hears, one frame's worth per frame.
+static struct {
+    const int16_t *pcm;
+    size_t n;
+    size_t pos;
+    float gain;
+    uint32_t mask;
+} s_inject;
+
+void patch_mic_pump_inject_start(const int16_t *pcm, size_t n, float gain, uint32_t consumer_mask) {
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_inject.pcm = pcm;
+    s_inject.n = n;
+    s_inject.pos = 0;
+    s_inject.gain = gain;
+    s_inject.mask = consumer_mask;
+    xSemaphoreGive(s_state_lock);
+}
+
+bool patch_mic_pump_inject_active(void) {
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    bool on = s_inject.pcm != NULL && s_inject.pos < s_inject.n;
+    xSemaphoreGive(s_state_lock);
+    return on;
+}
+
+void patch_mic_pump_inject_stop(void) {
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
+    s_inject.pcm = NULL;
+    xSemaphoreGive(s_state_lock);
+}
 
 void patch_mic_pump_tap_begin(pmps_consumer_t consumer, int16_t *cap, size_t cap_max) {
     xSemaphoreTake(s_state_lock, portMAX_DELAY);
@@ -246,7 +280,24 @@ static void pump_task(void *arg) {
         xSemaphoreGive(s_state_lock);
         bool any = false;
         for (int c = 0; c < PMPS_CONSUMER_COUNT; c++) if (want[c]) { any = true; break; }
-        if (!any && !s_tap.on) continue;     // drain DMA, drop frame; cheap
+
+        // This frame's share of any injected clip (taken under the lock, so a
+        // clip stopped mid-frame is not read after it is freed).
+        static int16_t inj[PATCH_MIC_PUMP_FRAME_SAMPLES];
+        size_t inj_n = 0;
+        float inj_gain = 0;
+        uint32_t inj_mask = 0;
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        if (s_inject.pcm && s_inject.pos < s_inject.n) {
+            inj_n = s_inject.n - s_inject.pos;
+            if (inj_n > samples) inj_n = samples;
+            memcpy(inj, s_inject.pcm + s_inject.pos, inj_n * sizeof(int16_t));
+            s_inject.pos += inj_n;
+            inj_gain = s_inject.gain;
+            inj_mask = s_inject.mask;
+        }
+        xSemaphoreGive(s_state_lock);
+        if (!any && !s_tap.on && inj_n == 0) continue;     // drain DMA, drop frame; cheap
 
         // Each consumer gets its own packing: one channel of each stereo pair
         // (XMOS channel 0 runs the full pipeline to AGC, channel 1 stops after
@@ -266,6 +317,14 @@ static void pump_task(void *arg) {
                 if (v > INT16_MAX) { v = INT16_MAX; clipped++; }
                 else if (v < INT16_MIN) { v = INT16_MIN; clipped++; }
                 pcm[i] = (int16_t)v;
+            }
+            if (inj_n > 0 && (inj_mask & (1u << c))) {
+                for (size_t i = 0; i < inj_n; i++) {
+                    int32_t v = pcm[i] + (int32_t)lrintf((float)inj[i] * inj_gain);
+                    if (v > INT16_MAX) { v = INT16_MAX; clipped++; }
+                    else if (v < INT16_MIN) { v = INT16_MIN; clipped++; }
+                    pcm[i] = (int16_t)v;
+                }
             }
             if (tapped) tap_feed(pcm, samples, clipped);
             if (!want[c]) continue;
