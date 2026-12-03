@@ -6,6 +6,8 @@
 #ifndef PATCH_OTA_H
 #define PATCH_OTA_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +16,14 @@ extern "C" {
 // push endpoint and must stay valid for the life of the program.
 void patch_ota_start(const char *running_version, const char *update_url, const char *token,
                      const char *hostname);
+
+// A newer release is only installed while `idle` returns true (no conversation
+// open); otherwise it is retried every minute. Set before patch_ota_start.
+void patch_ota_set_idle_check(bool (*idle)(void));
+
+// True while a release is downloading: the device must not open a conversation,
+// since the install ends in a restart.
+bool patch_ota_installing(void);
 
 // Check the release manifest now (also runs on a timer).
 void patch_ota_check_now(void);
