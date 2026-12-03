@@ -1173,7 +1173,9 @@ static void session_start_task(void *arg) {
         }
     }
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "ws start err=%d", err);
+        ESP_LOGE(TAG, "ws start err=%d (internal ram free=%u largest=%u)", err,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         esp_websocket_client_destroy(s_ws);
         s_ws = NULL;
         if (s_text_q)   { vQueueDelete(s_text_q);    s_text_q = NULL; }
