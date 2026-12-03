@@ -720,6 +720,8 @@ static char *s_diag_out;          // the answer being written, or NULL (console)
 static size_t s_diag_len, s_diag_cap;
 static int16_t *s_diag_audio;     // a capture to send with the answer
 static size_t s_diag_audio_len;   // samples
+static const int16_t *s_diag_in_audio;   // the running command's clip
+static size_t s_diag_in_len;
 
 static void diag_append(const char *text) {
     if (!s_diag_out) return;
@@ -1216,8 +1218,6 @@ typedef struct {
     size_t audio_len;    // samples
 } diag_req_t;
 static QueueHandle_t s_diag_q;
-static const int16_t *s_diag_in_audio;   // the running command's clip
-static size_t s_diag_in_len;
 
 #define DIAG_OUT_BYTES 8192
 #define DIAG_AUDIO_CHUNK_SAMPLES 1536  // 3 KB of PCM, 4 KB of base64 per frame
