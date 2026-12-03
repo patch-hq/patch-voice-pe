@@ -12,6 +12,7 @@
 #include "esp_websocket_client.h"
 #include "patch_tls.h"
 
+#define CONTROL_FRAME_MAX (64 * 1024)
 static const char *TAG = "patch-control";
 
 static patch_control_cfg_t s_cfg = {0};
@@ -52,19 +53,54 @@ static void on_event(void *handler_args, esp_event_base_t base,
             if (s_cfg.on_link_up) s_cfg.on_link_up(s_cfg.user);
             break;
         case WEBSOCKET_EVENT_DATA: {
-            if (d->op_code != 0x1 || d->data_len <= 0) break;  // text only
+            // A text frame can arrive in pieces (a read ends mid-frame when
+            // frames come back to back): put it back together before decoding.
+            static char *frame;
+            static size_t frame_len;
+            if (d->data_len <= 0) break;
+            const char *body = (const char *)d->data_ptr;
+            size_t body_len = (size_t)d->data_len;
+            if (d->payload_len > d->data_len) {
+                if (d->payload_offset == 0) {
+                    if (d->op_code != 0x1 || d->payload_len > CONTROL_FRAME_MAX) {
+                        ESP_LOGW(TAG, "dropping a %d-byte control frame", d->payload_len);
+                        free(frame);
+                        frame = NULL;
+                        break;
+                    }
+                    free(frame);
+                    frame = heap_caps_malloc((size_t)d->payload_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    frame_len = 0;
+                }
+                if (!frame || (size_t)d->payload_offset != frame_len ||
+                    frame_len + (size_t)d->data_len > (size_t)d->payload_len) {
+                    ESP_LOGW(TAG, "control frame pieces out of order; dropped");
+                    free(frame);
+                    frame = NULL;
+                    break;
+                }
+                memcpy(frame + frame_len, d->data_ptr, (size_t)d->data_len);
+                frame_len += (size_t)d->data_len;
+                if (frame_len < (size_t)d->payload_len) break;  // more to come
+                body = frame;
+                body_len = frame_len;
+            } else if (d->op_code != 0x1) {
+                break;  // text only
+            }
             pcf_inbound_t inb;
-            pcf_status_t st = pcf_decode((const char *)d->data_ptr, d->data_len, &inb);
+            pcf_status_t st = pcf_decode(body, body_len, &inb);
             if (st == PCF_ERR_UNKNOWN_FRAME) {
                 ESP_LOGI(TAG, "ignoring unknown control frame");
-                break;
+            } else if (st != PCF_OK) {
+                ESP_LOGW(TAG, "control decode err=%d body=%.*s", (int)st,
+                         (int)(body_len > 160 ? 160 : body_len), body);
+            } else if (s_cfg.on_inbound) {
+                s_cfg.on_inbound(&inb, s_cfg.user);
             }
-            if (st != PCF_OK) {
-                ESP_LOGW(TAG, "control decode err=%d body=%.*s",
-                         (int)st, (int)d->data_len, (const char *)d->data_ptr);
-                break;
+            if (body == frame) {
+                free(frame);
+                frame = NULL;
             }
-            if (s_cfg.on_inbound) s_cfg.on_inbound(&inb, s_cfg.user);
             break;
         }
         case WEBSOCKET_EVENT_CLOSED:
