@@ -92,7 +92,9 @@ static const int LOG_SCALE_SCALE_SHIFT = 6;
 //   probability_cutoff: 0.97, sliding_window_size: 5, tensor_arena_size: 22860.
 // probability_cutoff is quantised 0.0-1.0 -> 0-255 (the streaming model emits a
 // uint8 probability), matching ESPHome's WakeWordModel.
-static const uint8_t PROBABILITY_CUTOFF_DEFAULT_Q8 = (uint8_t) (0.97f * 255.0f + 0.5f);  // 247
+// The model's manifest says 0.97 (247); the mic study found 230 (0.90) wakes
+// more often at a distance and in noise with no false wakes (see patch_mic_pump.h).
+static const uint8_t PROBABILITY_CUTOFF_DEFAULT_Q8 = 230;
 // Diagnostics may move the cutoff for the mic study (not persisted).
 static volatile uint8_t s_cutoff_q8 = PROBABILITY_CUTOFF_DEFAULT_Q8;
 // Since the last stats reset: detections and the highest single-window probability.

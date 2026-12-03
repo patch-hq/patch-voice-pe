@@ -26,7 +26,7 @@ void patch_wakeword_pause(void);    // call on mute / session-active
 void patch_wakeword_resume(void);
 
 // Diagnostics (spec/16 § Diagnostics). The cutoff is the per-window probability
-// (0..255) the sliding window must average above to fire; 247 (0.97) ships.
+// (0..255) the sliding window must average above to fire; 230 (0.90) ships.
 void patch_wakeword_set_cutoff(uint8_t q8);
 uint8_t patch_wakeword_get_cutoff(void);
 // Detections and peak window probability since the last reset.
