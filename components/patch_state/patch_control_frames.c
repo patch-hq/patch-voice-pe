@@ -179,7 +179,7 @@ pcf_status_t pcf_encode_diag_result(char *out, size_t out_cap, size_t *written,
     if (!out || !id || !output) return PCF_ERR_PARSE;
     if (id[0] == '\0') return PCF_ERR_MISSING;
     pcf_writer_t w; w_init(&w, out, out_cap);
-    w_puts(&w, "{\"type\":\"diag_result\",\"id\":");
+    w_puts(&w, "{\"type\":\"diag_result\",\"requestId\":");
     w_quote(&w, id);
     w_puts(&w, ",\"ok\":");
     w_puts(&w, ok ? "true" : "false");
@@ -547,7 +547,7 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
                 if (have_server_now) return PCF_ERR_PARSE;
                 if (!r_u64(&r, &server_now)) return PCF_ERR_PARSE;
                 have_server_now = true;
-            } else if (strcmp(key, "id") == 0) {
+            } else if (strcmp(key, "requestId") == 0) {
                 if (have_diag_id) return PCF_ERR_PARSE;
                 if (!r_string(&r, diag_id, sizeof diag_id)) return PCF_ERR_PARSE;
                 have_diag_id = true;
