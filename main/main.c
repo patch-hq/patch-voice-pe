@@ -879,7 +879,7 @@ static void setup_status(void) {
         snprintf(ip, sizeof ip, IPSTR, IP2STR(&info.ip));
     }
     time_t now_t = time(NULL);
-    char line[512];
+    char line[768];
     snprintf(line, sizeof line, "SETUP {\"time\":%lld,\"version\":\"%s\",\"deviceId\":\"%s\",\"server\":\"%s\",\"wifi\":%s,"
            "\"ready\":%s,\"ip\":\"%s\",\"updateUrl\":\"%s\"}\n",
            (long long)now_t, FW_VERSION, p.device_id, p.server_url, patch_provision_wifi_configured() ? "true" : "false",
