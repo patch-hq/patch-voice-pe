@@ -173,6 +173,28 @@ pcf_status_t pcf_encode_audio_session_start(char *out, size_t out_cap,
     return w_finish(&w, written);
 }
 
+pcf_status_t pcf_encode_diag_result(char *out, size_t out_cap, size_t *written,
+                                    const char *id, bool ok, const char *output,
+                                    const char *audio_b64, bool more) {
+    if (!out || !id || !output) return PCF_ERR_PARSE;
+    if (id[0] == '\0') return PCF_ERR_MISSING;
+    pcf_writer_t w; w_init(&w, out, out_cap);
+    w_puts(&w, "{\"type\":\"diag_result\",\"id\":");
+    w_quote(&w, id);
+    w_puts(&w, ",\"ok\":");
+    w_puts(&w, ok ? "true" : "false");
+    w_puts(&w, ",\"output\":");
+    w_quote(&w, output);
+    if (audio_b64) {
+        w_puts(&w, ",\"audio\":");
+        w_quote(&w, audio_b64);
+    }
+    w_puts(&w, ",\"more\":");
+    w_puts(&w, more ? "true" : "false");
+    w_putc(&w, '}');
+    return w_finish(&w, written);
+}
+
 pcf_status_t pcf_encode_timer_stopped(char *out, size_t out_cap, size_t *written,
                                       const char *timer_id) {
     if (!out || !timer_id || timer_id[0] == '\0') return PCF_ERR_PARSE;
@@ -468,6 +490,10 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
     bool have_timers = false;
     int64_t server_now = 0;
     bool have_server_now = false;
+    char diag_id[PCF_DIAG_ID_MAX] = {0};
+    char diag_command[PCF_DIAG_COMMAND_MAX] = {0};
+    bool have_diag_id = false;
+    bool have_diag_command = false;
 
     if (!r_match(&r, '}')) {
         for (;;) {
@@ -521,6 +547,14 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
                 if (have_server_now) return PCF_ERR_PARSE;
                 if (!r_u64(&r, &server_now)) return PCF_ERR_PARSE;
                 have_server_now = true;
+            } else if (strcmp(key, "id") == 0) {
+                if (have_diag_id) return PCF_ERR_PARSE;
+                if (!r_string(&r, diag_id, sizeof diag_id)) return PCF_ERR_PARSE;
+                have_diag_id = true;
+            } else if (strcmp(key, "command") == 0) {
+                if (have_diag_command) return PCF_ERR_PARSE;
+                if (!r_string(&r, diag_command, sizeof diag_command)) return PCF_ERR_PARSE;
+                have_diag_command = true;
             } else if (strcmp(key, "state") == 0) {
                 if (have_led) return PCF_ERR_PARSE;
                 if (!r_string(&r, led_state, sizeof led_state)) return PCF_ERR_PARSE;
@@ -612,6 +646,14 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
         out->server_now_ms = server_now;
         out->timer_count = timer_count;
         memcpy(out->timers, timers, sizeof(pcf_timer_t) * (size_t)timer_count);
+        return PCF_OK;
+    }
+    if (strcmp(type, "diag") == 0) {
+        if (!have_diag_id || !have_diag_command) return PCF_ERR_MISSING;
+        if (diag_id[0] == '\0' || diag_command[0] == '\0') return PCF_ERR_MISSING;
+        out->kind = PCF_FRAME_DIAG;
+        snprintf(out->diag_id, sizeof out->diag_id, "%s", diag_id);
+        snprintf(out->diag_command, sizeof out->diag_command, "%s", diag_command);
         return PCF_OK;
     }
     if (strcmp(type, "error") == 0) {

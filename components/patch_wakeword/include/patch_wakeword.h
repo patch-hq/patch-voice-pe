@@ -12,6 +12,9 @@
 #ifndef PATCH_WAKEWORD_H
 #define PATCH_WAKEWORD_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,6 +24,13 @@ typedef void (*patch_wakeword_handler_t)(void *user);
 void patch_wakeword_init(patch_wakeword_handler_t handler, void *user);
 void patch_wakeword_pause(void);    // call on mute / session-active
 void patch_wakeword_resume(void);
+
+// Diagnostics (spec/16 § Diagnostics). The cutoff is the per-window probability
+// (0..255) the sliding window must average above to fire; 247 (0.97) ships.
+void patch_wakeword_set_cutoff(uint8_t q8);
+uint8_t patch_wakeword_get_cutoff(void);
+// Detections and peak window probability since the last reset.
+void patch_wakeword_stats(uint32_t *detections, uint8_t *peak, bool reset);
 
 #ifdef __cplusplus
 }

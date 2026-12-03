@@ -38,6 +38,10 @@ bool patch_codec_ready(void);
 // 1=AEC, 2=IC, 3=NS, 4=AGC). Mirrors ESPHome's voice_kit. Returns false on I2C
 // error. Used both at boot (ch0=AGC, ch1=NS) and for live A/B experiments.
 bool patch_codec_set_xmos_pipeline(int ch0_stage, int ch1_stage);
+// The stages last set (-1 before the first). Boot sets these:
+#define PATCH_XMOS_CH0_STAGE 4  // AGC (the whole pipeline)
+#define PATCH_XMOS_CH1_STAGE 3  // NS
+void patch_codec_get_xmos_pipeline(int *ch0_stage, int *ch1_stage);
 
 // Set the DAC PowerTune mode at runtime (page-1 regs 0x03/0x04). 0x08 = PTM_P1
 // (lowest distortion), 0x00 = PTM_P3/P4. For A/B distortion testing.

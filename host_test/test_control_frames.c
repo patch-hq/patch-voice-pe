@@ -297,6 +297,34 @@ static void test_encode_timer_stopped(void) {
     ASSERT_EQ_INT(pcf_encode_timer_stopped(b, sizeof b, &n, ""), PCF_ERR_PARSE);
 }
 
+
+static void test_decode_diag(void) {
+    pcf_inbound_t f;
+    const char *j = "{\"type\":\"diag\",\"id\":\"d1\",\"command\":\"miclevel 3000\"}";
+    ASSERT_EQ_INT(pcf_decode(j, strlen(j), &f), PCF_OK);
+    ASSERT_EQ_INT(f.kind, PCF_FRAME_DIAG);
+    ASSERT_EQ_STR(f.diag_id, "d1");
+    ASSERT_EQ_STR(f.diag_command, "miclevel 3000");
+
+    const char *no_cmd = "{\"type\":\"diag\",\"id\":\"d1\"}";
+    ASSERT_EQ_INT(pcf_decode(no_cmd, strlen(no_cmd), &f), PCF_ERR_MISSING);
+    const char *empty_id = "{\"type\":\"diag\",\"id\":\"\",\"command\":\"info\"}";
+    ASSERT_EQ_INT(pcf_decode(empty_id, strlen(empty_id), &f), PCF_ERR_MISSING);
+    const char *dup = "{\"type\":\"diag\",\"id\":\"a\",\"id\":\"b\",\"command\":\"info\"}";
+    ASSERT_EQ_INT(pcf_decode(dup, strlen(dup), &f), PCF_ERR_PARSE);
+}
+
+static void test_encode_diag_result(void) {
+    char buf[256]; size_t n = 0;
+    ASSERT_EQ_INT(pcf_encode_diag_result(buf, sizeof buf, &n, "d1", true, "rms -40.0 dBFS\n", NULL, false), PCF_OK);
+    ASSERT_EQ_STR(buf, "{\"type\":\"diag_result\",\"id\":\"d1\",\"ok\":true,\"output\":\"rms -40.0 dBFS\\n\",\"more\":false}");
+    ASSERT_EQ_INT(pcf_encode_diag_result(buf, sizeof buf, &n, "d2", true, "", "AAEC", true), PCF_OK);
+    ASSERT_EQ_STR(buf, "{\"type\":\"diag_result\",\"id\":\"d2\",\"ok\":true,\"output\":\"\",\"audio\":\"AAEC\",\"more\":true}");
+    ASSERT_EQ_INT(pcf_encode_diag_result(buf, sizeof buf, &n, "", true, "", NULL, false), PCF_ERR_MISSING);
+    char tiny[16];
+    ASSERT_EQ_INT(pcf_encode_diag_result(tiny, sizeof tiny, &n, "d1", false, "long output here", NULL, false), PCF_ERR_BUFFER);
+}
+
 int main(void) {
     TEST_RUN(test_session_start_followup_ms);
     fprintf(stderr, "test_control_frames\n");
@@ -321,5 +349,7 @@ int main(void) {
     TEST_RUN(test_decode_timers_rejects_bad);
     TEST_RUN(test_decode_timers_rejects_too_many);
     TEST_RUN(test_encode_timer_stopped);
+    TEST_RUN(test_decode_diag);
+    TEST_RUN(test_encode_diag_result);
     return 0;
 }

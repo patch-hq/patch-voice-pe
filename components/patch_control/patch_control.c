@@ -1,4 +1,5 @@
 #include "patch_control.h"
+#include "esp_heap_caps.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -199,6 +200,28 @@ bool patch_control_send_timer_stopped(const char *timer_id) {
     char buf[128]; size_t n = 0;
     if (pcf_encode_timer_stopped(buf, sizeof buf, &n, timer_id) != PCF_OK) return false;
     return send_text_frame(buf, n);
+}
+
+bool patch_control_send_diag_result(const char *id, bool ok, const char *output,
+                                    const char *audio_b64, bool more) {
+    // Sized from the payload: diag output and audio chunks are a few KB, and
+    // JSON escaping at most doubles the output (\uXXXX only for raw control bytes).
+    size_t cap = 160 + strlen(id) + 6 * strlen(output) + (audio_b64 ? strlen(audio_b64) : 0);
+    char *buf = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        ESP_LOGE(TAG, "diag_result alloc failed (%u bytes)", (unsigned)cap);
+        return false;
+    }
+    size_t n = 0;
+    pcf_status_t st = pcf_encode_diag_result(buf, cap, &n, id, ok, output, audio_b64, more);
+    bool sent = false;
+    if (st != PCF_OK) {
+        ESP_LOGE(TAG, "encode diag_result failed: %d", (int)st);
+    } else if (s_ws && esp_websocket_client_is_connected(s_ws)) {
+        sent = esp_websocket_client_send_text(s_ws, buf, n, pdMS_TO_TICKS(5000)) >= 0;
+    }
+    free(buf);
+    return sent;
 }
 
 bool patch_control_is_linked(void) {

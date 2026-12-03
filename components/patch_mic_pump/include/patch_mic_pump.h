@@ -54,6 +54,34 @@ void patch_mic_pump_set_muted(bool muted);
 // Release a borrowed frame back to the free list.
 void patch_mic_pump_release(const patch_mic_frame_t *f);
 
+// The mic as it ships, per consumer: the XMOS channel kept (0 = full pipeline
+// to AGC, 1 = up to noise suppression) and the shift from the 24-bit word in
+// its 32-bit slot down to int16 (16 = unity; each step less is +6 dB).
+#define PATCH_MIC_WAKE_CHANNEL   0
+#define PATCH_MIC_WAKE_SHIFT     16
+#define PATCH_MIC_UPLINK_CHANNEL 0
+#define PATCH_MIC_UPLINK_SHIFT   16
+
+// Diagnostics (spec/16 § Diagnostics) change these per consumer, not persisted.
+// Setters return false for an out-of-range value (channel 0/1, shift 12..20).
+bool patch_mic_pump_set_channel(pmps_consumer_t c, int ch);
+int  patch_mic_pump_get_channel(pmps_consumer_t c);
+bool patch_mic_pump_set_shift(pmps_consumer_t c, int shift);
+int  patch_mic_pump_get_shift(pmps_consumer_t c);
+
+// Level tap: from begin to end, every frame packed the way `consumer` takes it
+// is measured (and copied into `cap`, up to cap_max samples, when cap is not
+// NULL), whether or not that consumer is listening.
+typedef struct {
+    uint32_t samples;
+    int32_t peak;
+    uint32_t clipped;
+    int64_t sumsq;
+    size_t cap_len;
+} patch_mic_tap_t;
+void patch_mic_pump_tap_begin(pmps_consumer_t consumer, int16_t *cap, size_t cap_max);
+void patch_mic_pump_tap_end(patch_mic_tap_t *out);
+
 // Diagnostic counters (snapshot).
 void patch_mic_pump_get_stats(pmps_t *out);
 
