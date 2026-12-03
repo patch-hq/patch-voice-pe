@@ -35,7 +35,7 @@ The device restarts and connects. To remove it, revoke it in the same Patch sett
 
 ## Updates
 
-The device checks this repo's latest release every six hours and installs anything newer. To push a build yourself from any machine on the same network:
+The device checks this repo's latest release every six hours, and at once when Patch tells it a new one is out, and installs anything newer. It installs only when no conversation is open (otherwise it retries every minute) and ignores wakes while it installs. To push a build yourself from any machine on the same network:
 
 ```sh
 curl -H "Authorization: Bearer <device token>" --data-binary @patch-voice-pe.bin \

@@ -26,6 +26,10 @@ static const char *s_update_url;
 static const char *s_token;
 static esp_timer_handle_t s_timer;
 static volatile bool s_busy;
+static volatile bool s_installing;
+static bool (*s_idle)(void);
+#define IDLE_RETRY_US ((uint64_t)60 * 1000 * 1000)  // a newer version waits this long for a quiet moment
+static bool s_deferred;
 
 static bool extract_str(const char *body, const char *key, char *out, size_t cap) {
     char needle[48];
@@ -100,7 +104,14 @@ static void run_check(void) {
         ESP_LOGI(TAG, "up to date (%s, latest %s)", s_version, latest);
         return;
     }
+    if (s_idle && !s_idle()) {
+        // Never mid-session: wait for the conversation to end, then look again.
+        ESP_LOGI(TAG, "update %s -> %s waits for the session to end", s_version, latest);
+        s_deferred = true;
+        return;
+    }
     ESP_LOGI(TAG, "updating %s -> %s from %s", s_version, latest, url);
+    s_installing = true;
     esp_http_client_config_t hcfg = http_cfg(url);
     esp_https_ota_config_t ocfg = { .http_config = &hcfg };
     esp_err_t err = esp_https_ota(&ocfg);
@@ -108,14 +119,16 @@ static void run_check(void) {
         ESP_LOGI(TAG, "update installed; restarting");
         esp_restart();
     }
+    s_installing = false;
     ESP_LOGE(TAG, "update failed: %s", esp_err_to_name(err));
 }
 
 static void check_task(void *arg) {
     (void)arg;
+    s_deferred = false;
     run_check();
     s_busy = false;
-    esp_timer_start_once(s_timer, CHECK_INTERVAL_US);
+    esp_timer_start_once(s_timer, s_deferred ? IDLE_RETRY_US : CHECK_INTERVAL_US);
     vTaskDelete(NULL);
 }
 
@@ -128,6 +141,10 @@ static void timer_cb(void *arg) {
         esp_timer_start_once(s_timer, CHECK_INTERVAL_US);
     }
 }
+
+void patch_ota_set_idle_check(bool (*idle)(void)) { s_idle = idle; }
+
+bool patch_ota_installing(void) { return s_installing; }
 
 void patch_ota_check_now(void) {
     if (!s_timer) return;

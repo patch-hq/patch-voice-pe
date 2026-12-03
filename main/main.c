@@ -575,12 +575,16 @@ static void barge_in(const char *why) {
 
 static volatile bool s_wake_count_only = false;  // diag "wakemode count"
 
+// A firmware update installs only when no conversation is open.
+static bool ota_idle(void) { return !patch_audio_session_active(); }
+
 static void on_wake_word(void *u) {
     (void)u;
     // Counting wakes for a mic study: the detection is counted, nothing opens.
     if (s_wake_count_only) return;
     if (timers_stop_alarm()) return;  // "Hey Jarvis" is how an alarm is stopped by voice
     if (patch_button_is_muted() || !patch_control_is_linked()) return;
+    if (patch_ota_installing()) return;  // a firmware install ends in a restart: no new conversation
     if (patch_audio_session_active()) {
         if (reply_playing()) barge_in("wake word");
         return;  // already listening: nothing to do
@@ -609,7 +613,7 @@ static void on_button(pb_event_t ev, void *user) {
                 }
             } else if (patch_audio_session_active() && reply_playing()) {
                 barge_in("button");
-            } else if (!patch_audio_session_active() && !patch_button_is_muted()
+            } else if (!patch_audio_session_active() && !patch_button_is_muted() && !patch_ota_installing()
                        && patch_control_is_linked()) {
                 // Push-to-talk: behaves like a wake-word fire.
                 pds_dispatch(&s_state, PDS_EV_WAKE_FIRED);
@@ -1411,6 +1415,7 @@ void app_main(void) {
     uint8_t mac[6];
     esp_efuse_mac_get_default(mac);
     snprintf(hostname, sizeof hostname, "patch-voice-%02x%02x%02x", mac[3], mac[4], mac[5]);
+    patch_ota_set_idle_check(ota_idle);
     patch_ota_start(FW_VERSION, s_prov.update_url, s_prov.token, hostname);
 
     ESP_LOGI(TAG, "patch voice-device init complete; deviceId=%s", s_prov.device_id);
