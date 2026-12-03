@@ -288,6 +288,26 @@ static bool r_string(pcf_reader_t *r, char *out, size_t out_cap) {
 
 // Skip a value (string, bool, null, number). Used to ignore unknown keys.
 // Returns false on malformed.
+// A base64 string, as a span of the input (no copy). Only the base64 alphabet
+// is allowed, so there is nothing to unescape.
+static bool r_b64_span(pcf_reader_t *r, const char **out, size_t *len) {
+    r_skip_ws(r);
+    if (r->p >= r->end || *r->p != '"') return false;
+    const char *start = ++r->p;
+    while (r->p < r->end && *r->p != '"') {
+        char c = *r->p;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '+' || c == '/' || c == '=';
+        if (!ok) return false;
+        r->p++;
+    }
+    if (r->p >= r->end) return false;
+    *out = start;
+    *len = (size_t)(r->p - start);
+    r->p++;
+    return true;
+}
+
 static bool r_skip_value(pcf_reader_t *r) {
     r_skip_ws(r);
     if (r->p >= r->end) return false;
@@ -494,6 +514,11 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
     char diag_command[PCF_DIAG_COMMAND_MAX] = {0};
     bool have_diag_id = false;
     bool have_diag_command = false;
+    const char *diag_audio = NULL;
+    size_t diag_audio_len = 0;
+    bool have_diag_audio = false;
+    bool diag_more = false;
+    bool have_diag_more = false;
 
     if (!r_match(&r, '}')) {
         for (;;) {
@@ -551,6 +576,14 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
                 if (have_diag_id) return PCF_ERR_PARSE;
                 if (!r_string(&r, diag_id, sizeof diag_id)) return PCF_ERR_PARSE;
                 have_diag_id = true;
+            } else if (strcmp(key, "audio") == 0) {
+                if (have_diag_audio) return PCF_ERR_PARSE;
+                if (!r_b64_span(&r, &diag_audio, &diag_audio_len)) return PCF_ERR_PARSE;
+                have_diag_audio = true;
+            } else if (strcmp(key, "more") == 0) {
+                if (have_diag_more) return PCF_ERR_PARSE;
+                if (!r_bool(&r, &diag_more)) return PCF_ERR_PARSE;
+                have_diag_more = true;
             } else if (strcmp(key, "command") == 0) {
                 if (have_diag_command) return PCF_ERR_PARSE;
                 if (!r_string(&r, diag_command, sizeof diag_command)) return PCF_ERR_PARSE;
@@ -654,6 +687,9 @@ pcf_status_t pcf_decode(const char *json, size_t len, pcf_inbound_t *out) {
         out->kind = PCF_FRAME_DIAG;
         snprintf(out->diag_id, sizeof out->diag_id, "%s", diag_id);
         snprintf(out->diag_command, sizeof out->diag_command, "%s", diag_command);
+        out->diag_audio = have_diag_audio ? diag_audio : NULL;
+        out->diag_audio_len = have_diag_audio ? diag_audio_len : 0;
+        out->diag_more = diag_more;
         return PCF_OK;
     }
     if (strcmp(type, "error") == 0) {

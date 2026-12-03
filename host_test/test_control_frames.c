@@ -310,6 +310,16 @@ static void test_decode_diag(void) {
     ASSERT_EQ_INT(pcf_decode(no_cmd, strlen(no_cmd), &f), PCF_ERR_MISSING);
     const char *empty_id = "{\"type\":\"diag\",\"requestId\":\"\",\"command\":\"info\"}";
     ASSERT_EQ_INT(pcf_decode(empty_id, strlen(empty_id), &f), PCF_ERR_MISSING);
+    const char *with_audio = "{\"type\":\"diag\",\"requestId\":\"d3\",\"command\":\"inject both 0\",\"audio\":\"AAEC/w==\",\"more\":true}";
+    ASSERT_EQ_INT(pcf_decode(with_audio, strlen(with_audio), &f), PCF_OK);
+    ASSERT_EQ_INT((long)f.diag_audio_len, 8);
+    ASSERT_TRUE(strncmp(f.diag_audio, "AAEC/w==", 8) == 0);
+    ASSERT_TRUE(f.diag_more);
+    ASSERT_EQ_INT(pcf_decode(j, strlen(j), &f), PCF_OK);
+    ASSERT_TRUE(f.diag_audio == NULL);
+    ASSERT_FALSE(f.diag_more);
+    const char *bad_b64 = "{\"type\":\"diag\",\"requestId\":\"d3\",\"command\":\"x\",\"audio\":\"AA\\nE\"}";
+    ASSERT_EQ_INT(pcf_decode(bad_b64, strlen(bad_b64), &f), PCF_ERR_PARSE);
     const char *dup = "{\"type\":\"diag\",\"requestId\":\"a\",\"requestId\":\"b\",\"command\":\"info\"}";
     ASSERT_EQ_INT(pcf_decode(dup, strlen(dup), &f), PCF_ERR_PARSE);
 }

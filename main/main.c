@@ -1076,6 +1076,41 @@ static bool handle_diag_line(const char *line) {
             return false;
         }
         diag_measure(ms, who, capture);
+    } else if (strncmp(line, "inject", 6) == 0) {
+        // "inject [wake|uplink|both] [gain_db] [capture]": mix the clip sent with
+        // this command into the mic, on top of what it hears, and wait for it
+        // to play; with capture, the uplink is captured meanwhile.
+        char who_s[16] = "both", cap_s[16] = "";
+        float gain_db = 0;
+        sscanf(line + 6, "%15s %f %15s", who_s, &gain_db, cap_s);
+        uint32_t mask;
+        if (strcmp(who_s, "both") == 0) mask = (1u << PMPS_CONSUMER_WAKEWORD) | (1u << PMPS_CONSUMER_AUDIO);
+        else if (strcmp(who_s, "wake") == 0) mask = 1u << PMPS_CONSUMER_WAKEWORD;
+        else if (strcmp(who_s, "uplink") == 0) mask = 1u << PMPS_CONSUMER_AUDIO;
+        else {
+            dout("inject wake|uplink|both [gain_db] [capture]");
+            return false;
+        }
+        if (!s_diag_in_audio || s_diag_in_len == 0) {
+            dout("inject needs a clip sent with the command");
+            return false;
+        }
+        int ms = (int)(s_diag_in_len / 16);
+        uint32_t w0;
+        uint8_t p0;
+        patch_wakeword_stats(&w0, &p0, true);
+        patch_mic_pump_inject_start(s_diag_in_audio, s_diag_in_len, powf(10.0f, gain_db / 20.0f), mask);
+        if (strcmp(cap_s, "capture") == 0) {
+            diag_measure(ms + 300, PMPS_CONSUMER_AUDIO, true);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(ms + 300));
+            uint32_t wakes;
+            uint8_t wpeak;
+            patch_wakeword_stats(&wakes, &wpeak, false);
+            dout("injected %d ms at %+.1f dB: wakes=%lu wake_peak=%u/255", ms, (double)gain_db,
+                 (unsigned long)wakes, (unsigned)wpeak);
+        }
+        patch_mic_pump_inject_stop();
     } else if (strncmp(line, "wakes", 5) == 0) {
         uint32_t n;
         uint8_t peak;
@@ -1177,8 +1212,12 @@ static bool remote_allowed(const char *line) {
 typedef struct {
     char id[PCF_DIAG_ID_MAX];
     char command[PCF_DIAG_COMMAND_MAX];
+    int16_t *audio;      // a clip sent with the command (PSRAM), or NULL
+    size_t audio_len;    // samples
 } diag_req_t;
 static QueueHandle_t s_diag_q;
+static const int16_t *s_diag_in_audio;   // the running command's clip
+static size_t s_diag_in_len;
 
 #define DIAG_OUT_BYTES 8192
 #define DIAG_AUDIO_CHUNK_SAMPLES 1536  // 3 KB of PCM, 4 KB of base64 per frame
@@ -1190,6 +1229,7 @@ static void diag_remote_task(void *arg) {
         if (xQueueReceive(s_diag_q, &req, portMAX_DELAY) != pdTRUE) continue;
         char *out = heap_caps_malloc(DIAG_OUT_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!out) {
+            free(req.audio);
             patch_control_send_diag_result(req.id, false, "no memory for the answer", NULL, false);
             continue;
         }
@@ -1199,6 +1239,8 @@ static void diag_remote_task(void *arg) {
         s_diag_out = out;
         s_diag_len = 0;
         s_diag_cap = DIAG_OUT_BYTES;
+        s_diag_in_audio = req.audio;
+        s_diag_in_len = req.audio_len;
         if (remote_allowed(req.command)) {
             ok = handle_diag_line(req.command);
         } else {
@@ -1210,7 +1252,10 @@ static void diag_remote_task(void *arg) {
         s_diag_audio = NULL;
         s_diag_audio_len = 0;
         s_diag_out = NULL;
+        s_diag_in_audio = NULL;
+        s_diag_in_len = 0;
         xSemaphoreGive(s_diag_lock);
+        free(req.audio);
 
         bool sent = patch_control_send_diag_result(req.id, ok, out, NULL, audio != NULL);
         free(out);
@@ -1237,11 +1282,56 @@ static void diag_remote_task(void *arg) {
     }
 }
 
+// A clip arriving with a command, chunk by chunk, before the command runs.
+#define DIAG_IN_MAX_SAMPLES (16000 * 15)
+static char s_rx_id[PCF_DIAG_ID_MAX];
+static int16_t *s_rx_audio;
+static size_t s_rx_len;
+static bool s_rx_failed;
+
 static void diag_from_patch(const pcf_inbound_t *f) {
-    diag_req_t req;
+    if (strcmp(s_rx_id, f->diag_id) != 0) {
+        // A new request: whatever was half-received for an older one is dropped.
+        free(s_rx_audio);
+        s_rx_audio = NULL;
+        s_rx_len = 0;
+        s_rx_failed = false;
+        snprintf(s_rx_id, sizeof s_rx_id, "%s", f->diag_id);
+    }
+    if (f->diag_audio_len > 0 && !s_rx_failed) {
+        if (!s_rx_audio) {
+            s_rx_audio = heap_caps_malloc(DIAG_IN_MAX_SAMPLES * sizeof(int16_t),
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+        size_t room = (DIAG_IN_MAX_SAMPLES - s_rx_len) * sizeof(int16_t);
+        size_t olen = 0;
+        if (!s_rx_audio ||
+            mbedtls_base64_decode((unsigned char *)(s_rx_audio + s_rx_len), room, &olen,
+                                  (const unsigned char *)f->diag_audio, f->diag_audio_len) != 0 ||
+            olen % 2 != 0) {
+            s_rx_failed = true;
+        } else {
+            s_rx_len += olen / 2;
+        }
+    }
+    if (f->diag_more) return;
+    diag_req_t req = {0};
     snprintf(req.id, sizeof req.id, "%s", f->diag_id);
     snprintf(req.command, sizeof req.command, "%s", f->diag_command);
+    bool failed = s_rx_failed;
+    req.audio = s_rx_audio;
+    req.audio_len = s_rx_len;
+    s_rx_audio = NULL;
+    s_rx_len = 0;
+    s_rx_failed = false;
+    s_rx_id[0] = '\0';
+    if (failed) {
+        free(req.audio);
+        patch_control_send_diag_result(req.id, false, "the clip did not arrive whole (bad base64, or over 15 s)", NULL, false);
+        return;
+    }
     if (xQueueSend(s_diag_q, &req, 0) != pdTRUE) {
+        free(req.audio);
         patch_control_send_diag_result(req.id, false, "busy: another diagnostic is running", NULL, false);
     }
 }

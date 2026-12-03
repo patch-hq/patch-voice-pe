@@ -116,6 +116,12 @@ typedef struct {
     // line; the answer goes back as diag_result with the same id.
     char diag_id[PCF_DIAG_ID_MAX];
     char diag_command[PCF_DIAG_COMMAND_MAX];
+    // diag: a chunk of base64 PCM16 16 kHz mono sent with the command (for
+    // `inject`), pointing into the decoded frame's own bytes (valid only while
+    // the frame is), and whether more chunks of the same request follow.
+    const char *diag_audio;
+    size_t diag_audio_len;
+    bool diag_more;
 } pcf_inbound_t;
 
 // ---- Encoders (device → host) ----
