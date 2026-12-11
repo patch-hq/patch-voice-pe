@@ -179,9 +179,12 @@ static uint32_t s_send_lost = 0;   // mic frames lost after every send retry fai
 // voice and this divisor turns what is left down so it is not heard as the user.
 // 1 = full level. Tunable from the console (`duck N`) to find the level where
 // the user is heard and the reply is not.
-static volatile int s_duck_div = 8;
+static volatile int s_duck_div = 64;
 // Old behaviour, kept for A/B: drop the mic entirely while reply audio arrives.
-static volatile bool s_skip_uplink_during_tts = false;
+static volatile bool s_skip_uplink_during_tts = true;
+// Set by patch_audio_preroll_from_now(): the next session starts with the mic
+// audio captured since this moment.
+static volatile int64_t s_preroll_since_us = 0;
 
 static void i2s_init(void) {
     // HA Voice PE: the TLV320AIC3204 codec (fronted by the XMOS DSP) is the
@@ -394,7 +397,7 @@ static void miccap_play_task(void *arg) {
     vTaskDelete(NULL);
 }
 void patch_audio_miccap(int scale_pct) {
-    const int CAP = 24000;   // 1.5 s @ 16 kHz
+    const int CAP = 48000;   // 3 s @ 16 kHz
     int16_t *buf = heap_caps_malloc(CAP * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     if (!buf) { ESP_LOGW(TAG, "miccap: no mem"); return; }
     QueueHandle_t q = (QueueHandle_t)patch_mic_pump_subscribe(PMPS_CONSUMER_AUDIO);
@@ -403,7 +406,7 @@ void patch_audio_miccap(int scale_pct) {
     xTaskCreatePinnedToCore(miccap_play_task, "spk-cap", 4096,
                             (void *)(intptr_t)scale_pct, 6, NULL, 1);
     int n = 0;
-    int64_t end = esp_timer_get_time() + 1700000;
+    int64_t end = esp_timer_get_time() + 3200000;
     while (n < CAP && esp_timer_get_time() < end) {
         patch_mic_frame_t *f = NULL;
         if (xQueueReceive(q, &f, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -414,16 +417,39 @@ void patch_audio_miccap(int scale_pct) {
         }
     }
     patch_mic_pump_unsubscribe(PMPS_CONSUMER_AUDIO);
-    ESP_LOGI(TAG, "MICCAP_START n=%d sr=16000", n);
-    // Dump hex in 64-sample lines so the host can read steadily.
-    for (int i = 0; i < n; i += 64) {
-        char line[64 * 4 + 16];
-        int o = 0;
-        o += snprintf(line + o, sizeof line - o, "MX:");
-        for (int j = i; j < i + 64 && j < n; j++)
-            o += snprintf(line + o, sizeof line - o, "%04x", (uint16_t)buf[j]);
-        printf("%s\n", line);
+    // One-line summary for the network log, in dBFS: the whole capture's RMS,
+    // and the 90th-percentile 100 ms window (the level while something was
+    // actually sounding, so silence around a clip does not drag it down).
+    {
+        double sum = 0;
+        int peak = 0;
+        enum { WIN = 1600, MAXW = 48000 / 1600 };
+        double wins[MAXW];
+        int nw = 0;
+        for (int w = 0; w + WIN <= n && nw < MAXW; w += WIN) {
+            double ws = 0;
+            for (int i = w; i < w + WIN; i++) ws += (double)buf[i] * buf[i];
+            wins[nw++] = sqrt(ws / WIN);
+        }
+        for (int i = 0; i < n; i++) {
+            int v = buf[i] < 0 ? -buf[i] : buf[i];
+            if (v > peak) peak = v;
+            sum += (double)buf[i] * buf[i];
+        }
+        for (int i = 1; i < nw; i++) {  // insertion sort, nw <= 30
+            double k = wins[i]; int j = i - 1;
+            while (j >= 0 && wins[j] > k) { wins[j + 1] = wins[j]; j--; }
+            wins[j + 1] = k;
+        }
+        double p90 = nw > 0 ? wins[(nw * 9) / 10 < nw ? (nw * 9) / 10 : nw - 1] : 0;
+        double rms = n > 0 ? sqrt(sum / n) : 0;
+        #define DB(x) ((x) > 0 ? 20.0 * log10((x) / 32768.0) : -120.0)
+        ESP_LOGW(TAG, "MICCAP_SUMMARY scale=%d%% samples=%d rms_dbfs=%.1f p90_dbfs=%.1f peak_dbfs=%.1f",
+                 scale_pct, n, DB(rms), DB(p90), DB((double)peak));
+        #undef DB
     }
+    // (The raw-sample dump to USB is gone: printed with nobody reading the port
+    // it stalled the next capture for many seconds.)
     printf("MICCAP_END\n");
     free(buf);
 }
@@ -1124,6 +1150,21 @@ static void session_start_task(void *arg) {
     }
     // Drop anything left from the previous session (its tasks have exited).
     if (s_up_buf) xStreamBufferReset(s_up_buf);
+    // A session reopened by an interrupt starts with the audio said since the
+    // interrupt, so the words straight after it are not lost in the reconnect.
+    if (s_up_buf && s_preroll_since_us > 0) {
+        int64_t ms = (esp_timer_get_time() - s_preroll_since_us) / 1000 + 200;
+        s_preroll_since_us = 0;
+        if (ms > 2000) ms = 2000;
+        size_t want = (size_t)ms * 16;
+        int16_t *tmp = heap_caps_malloc(want * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (tmp) {
+            size_t got = patch_mic_pump_copy_preroll(tmp, want);
+            xStreamBufferSend(s_up_buf, tmp, got * sizeof(int16_t), 0);
+            free(tmp);
+            ESP_LOGI(TAG, "session starts with %u ms of audio from before it opened", (unsigned)(got / 16));
+        }
+    }
     QueueHandle_t pump_q = (QueueHandle_t)patch_mic_pump_subscribe(PMPS_CONSUMER_AUDIO);
     if (!s_up_buf || !pump_q ||
         xTaskCreatePinnedToCoreWithCaps(mic_consumer_task, "patch-mic", 8192, pump_q, 6, &s_mic_task, 0,
@@ -1248,3 +1289,5 @@ void patch_audio_set_duck(int divisor) {
 int patch_audio_get_duck(void) { return s_duck_div; }
 
 void patch_audio_set_skip_uplink_during_tts(bool skip) { s_skip_uplink_during_tts = skip; }
+
+void patch_audio_preroll_from_now(void) { s_preroll_since_us = esp_timer_get_time(); }

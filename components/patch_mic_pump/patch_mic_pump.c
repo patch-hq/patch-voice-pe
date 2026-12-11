@@ -23,9 +23,24 @@
 #include "esp_heap_caps.h"
 #include "driver/i2s_std.h"
 
+// The last PREROLL_SAMPLES of mic audio, always kept, so audio said just before
+// a session (re)opens can still be sent (an interrupt reopens the session, and
+// the words straight after it would otherwise fall in the reconnect gap).
+#define PREROLL_SAMPLES (16000 * 2)
+static int16_t *s_preroll = NULL;
+static size_t s_preroll_head = 0;     // next write index
+static portMUX_TYPE s_preroll_mux = portMUX_INITIALIZER_UNLOCKED;
+
 // Which XMOS output channel the mic frames come from (0 = primary, 1 = secondary);
 // switchable at runtime for A/B tests (console `micch N`).
 static volatile int s_channel = 0;
+// The wake word listens on its own channel. As in Home Assistant's firmware it
+// is channel 1: the XMOS echo canceller has removed most of the device's own
+// voice there and there is no AGC to pump the remainder back up, so the wake
+// word still hears "Hey Patch" while a reply plays. That channel sits far below
+// full scale, hence a fixed gain (HA uses 4). Console: `wwch N`, `wwgain N`.
+static volatile int s_ww_channel = 1;
+static volatile int s_ww_gain = 4;
 
 static const char *TAG = "patch-mic-pump";
 
@@ -34,6 +49,7 @@ static const char *TAG = "patch-mic-pump";
 
 struct patch_mic_frame_s {
     int16_t pcm[PATCH_MIC_PUMP_FRAME_SAMPLES];
+    int16_t pcm_ww[PATCH_MIC_PUMP_FRAME_SAMPLES];   // the wake word's channel, with its gain
     size_t  samples;
     int     refcount;       // # consumers currently holding this frame
 };
@@ -47,6 +63,7 @@ static pmps_t s_state;
 static TaskHandle_t s_task = NULL;
 
 const int16_t *patch_mic_frame_data(const patch_mic_frame_t *f) { return f ? f->pcm : NULL; }
+const int16_t *patch_mic_frame_wakeword_data(const patch_mic_frame_t *f) { return f ? f->pcm_ww : NULL; }
 size_t         patch_mic_frame_samples(const patch_mic_frame_t *f) { return f ? f->samples : 0; }
 
 void patch_mic_pump_release(const patch_mic_frame_t *cf) {
@@ -195,7 +212,22 @@ static void pump_task(void *arg) {
         for (size_t i = 0; i < samples; i++) {
             f->pcm[i] = (int16_t)(i32buf[i * I2S_CH + ch] >> 16);
         }
+        {
+            const int wch = s_ww_channel, g = s_ww_gain;
+            for (size_t i = 0; i < samples; i++) {
+                int32_t v = (i32buf[i * I2S_CH + wch] >> 16) * g;
+                f->pcm_ww[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            }
+        }
         f->samples = samples;
+        if (s_preroll) {
+            taskENTER_CRITICAL(&s_preroll_mux);
+            for (size_t i = 0; i < samples; i++) {
+                s_preroll[s_preroll_head] = f->pcm[i];
+                s_preroll_head = (s_preroll_head + 1) % PREROLL_SAMPLES;
+            }
+            taskEXIT_CRITICAL(&s_preroll_mux);
+        }
 
         // Set refcount to the number of consumers we'll hand this to BEFORE
         // posting, so the first consumer can't free it while the second is
@@ -239,6 +271,7 @@ static void pump_task(void *arg) {
 }
 
 void patch_mic_pump_init(void *rx_chan) {
+    if (!s_preroll) s_preroll = heap_caps_calloc(PREROLL_SAMPLES, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_task) return;     // already initialised
     s_rx = (i2s_chan_handle_t)rx_chan;
     if (!s_rx) {
@@ -270,3 +303,20 @@ void patch_mic_pump_init(void *rx_chan) {
 
 void patch_mic_pump_set_channel(int ch) { s_channel = (ch == 1) ? 1 : 0; }
 int patch_mic_pump_get_channel(void) { return s_channel; }
+
+size_t patch_mic_pump_copy_preroll(int16_t *dst, size_t samples) {
+    if (!s_preroll || !dst) return 0;
+    if (samples > PREROLL_SAMPLES) samples = PREROLL_SAMPLES;
+    taskENTER_CRITICAL(&s_preroll_mux);
+    size_t start = (s_preroll_head + PREROLL_SAMPLES - samples) % PREROLL_SAMPLES;
+    for (size_t i = 0; i < samples; i++) dst[i] = s_preroll[(start + i) % PREROLL_SAMPLES];
+    taskEXIT_CRITICAL(&s_preroll_mux);
+    return samples;
+}
+
+void patch_mic_pump_set_wakeword_channel(int ch, int gain) {
+    s_ww_channel = (ch == 0) ? 0 : 1;
+    if (gain >= 1 && gain <= 64) s_ww_gain = gain;
+}
+int patch_mic_pump_get_wakeword_channel(void) { return s_ww_channel; }
+int patch_mic_pump_get_wakeword_gain(void) { return s_ww_gain; }

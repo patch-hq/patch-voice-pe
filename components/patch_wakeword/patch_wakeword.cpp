@@ -396,7 +396,7 @@ void wakeword_task(void *arg) {
     patch_mic_frame_t *f = nullptr;
     if (xQueueReceive(q, &f, pdMS_TO_TICKS(40)) != pdTRUE) continue;
 
-    const int16_t *src = patch_mic_frame_data(f);
+    const int16_t *src = patch_mic_frame_wakeword_data(f);
     size_t remaining = patch_mic_frame_samples(f);
     // F1 diagnostic: accumulate peak mic amplitude this window so we can tell
     // whether the mic path is delivering real audio (non-zero) or silence.

@@ -483,6 +483,7 @@ static void barge_in_task(void *arg) {
 static void barge_in(const char *why) {
     if (!patch_audio_session_active() || s_reopen_after_close) return;
     ESP_LOGI(TAG, "interrupting the reply (%s)", why);
+    patch_audio_preroll_from_now();
     s_reopen_after_close = true;
     patch_led_set_phase(PLED_PHASE_LISTENING);
     if (xTaskCreate(barge_in_task, "barge-in", 4096, NULL, 5, NULL) != pdPASS) s_reopen_after_close = false;
@@ -778,6 +779,14 @@ static void handle_diag_line(const char *line) {
         sscanf(line + 4, "%d %d", &a, &b);
         ESP_LOGW(TAG, "diag: xmos pipeline ch0=%d ch1=%d -> %d", a, b,
                  (int)patch_codec_set_xmos_pipeline(a, b));
+    } else if (strncmp(line, "wwch", 4) == 0 || strncmp(line, "wwgain", 6) == 0) {
+        // "wwch N" / "wwgain N": which channel the wake word hears, and its gain.
+        int ch = patch_mic_pump_get_wakeword_channel(), g = patch_mic_pump_get_wakeword_gain();
+        if (strncmp(line, "wwgain", 6) == 0) sscanf(line + 6, "%d", &g);
+        else sscanf(line + 4, "%d", &ch);
+        patch_mic_pump_set_wakeword_channel(ch, g);
+        ESP_LOGW(TAG, "diag: wake word on channel %d, gain %d",
+                 patch_mic_pump_get_wakeword_channel(), patch_mic_pump_get_wakeword_gain());
     } else if (strncmp(line, "micch", 5) == 0) {
         // "micch 0|1": which XMOS output channel the mic frames come from.
         int ch = patch_mic_pump_get_channel();

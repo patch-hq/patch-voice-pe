@@ -51,6 +51,14 @@ void  patch_mic_pump_unsubscribe(pmps_consumer_t c);
 // publish to any consumer.
 void patch_mic_pump_set_muted(bool muted);
 // Pick which XMOS output channel the frames come from (0 or 1).
+// Copy the most recent `samples` of mic audio (up to 2 s) into dst, oldest
+// first. Returns how many were copied.
+size_t patch_mic_pump_copy_preroll(int16_t *dst, size_t samples);
+// The same frame as the wake word hears it: its own channel and gain.
+const int16_t *patch_mic_frame_wakeword_data(const patch_mic_frame_t *f);
+void patch_mic_pump_set_wakeword_channel(int ch, int gain);
+int patch_mic_pump_get_wakeword_channel(void);
+int patch_mic_pump_get_wakeword_gain(void);
 void patch_mic_pump_set_channel(int ch);
 int patch_mic_pump_get_channel(void);
 
